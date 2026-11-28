@@ -1214,24 +1214,29 @@ impl SrtlaConnection {
     /// the monotonic clock, not `tokio::time::Instant`.
     #[inline(always)]
     pub fn is_timed_out(&self, now_ms: u64) -> bool {
-        let now = now_ms;
+        self.is_timed_out_with_budget(now_ms, self.conn_timeout_ms)
+    }
+
+    /// Check the same per-link timeout with a caller-owned receive budget.
+    #[inline]
+    pub fn is_timed_out_with_budget(&self, now_ms: u64, receive_ms: u64) -> bool {
         // During initial registration (not yet connected), allow grace period
         if !self.connected {
             // If this connection was never established (connection_established_ms == 0),
             // check if we're still within the startup grace period
-            if self.reconnection.in_startup_grace(now) {
+            if self.reconnection.in_startup_grace(now_ms) {
                 return false;
             }
             // After grace period, or for connections that were previously established,
             // if we've never received anything or haven't received in a while, consider it timed out
             return self
                 .last_received
-                .is_none_or(|lr| now.saturating_sub(lr) >= self.conn_timeout_ms);
+                .is_none_or(|lr| now_ms.saturating_sub(lr) >= receive_ms);
         }
 
         // For established connections, check normal timeout
         if let Some(lr) = self.last_received {
-            now.saturating_sub(lr) >= self.conn_timeout_ms
+            now_ms.saturating_sub(lr) >= receive_ms
         } else {
             false
         }
@@ -1397,6 +1402,14 @@ impl SrtlaConnection {
     /// included, control frames excluded.
     pub fn session_bytes_sent(&self) -> u64 {
         self.bitrate.bytes_sent_total
+    }
+
+    /// Keep logical identity and cumulative bytes on a freshly dialed path.
+    /// The new connection retains its own socket-scoped state and ACK epoch.
+    pub fn inherit_link_identity(&mut self, previous: &Self, now_ms: u64) {
+        self.conn_id = previous.conn_id;
+        self.bitrate.bytes_sent_total = previous.session_bytes_sent();
+        self.bitrate.reset(now_ms);
     }
 
     /// Pick the batch regime for this connection from its observed

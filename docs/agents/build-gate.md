@@ -111,3 +111,18 @@ plus `scripts/release_version_contract_test.sh`, `scripts/deb_version_ordering_t
 and `scripts/check-doc-refs.sh` (every `docs/` path named in this file and `README.md`
 must resolve).
 
+### Offline release fixtures
+
+Run from the repository root on Linux x86-64 with Bash, Python 3.11 or newer,
+`dpkg-deb`, native and AArch64 C compilers, and binutils for both architectures.
+
+```bash
+bash scripts/release_artifact_contract_test.sh
+PYTHONPATH=ci python3 scripts/release_attachment_contract_test.py
+PYTHONPATH=ci python3 scripts/release_readback_contract_test.py
+```
+
+PR CI runs the native producer fixture in `test` and the attachment and passive
+readback fixtures in the `build-deb` cross leg after installing its C toolchain.
+These checks use synthetic ELF/DEB inputs or local response fixtures. They do not
+run a release, dispatch APT, or qualify the Bookworm Rust build.

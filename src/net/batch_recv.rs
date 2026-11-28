@@ -190,9 +190,9 @@ mod unix_impl {
         /// Returns WouldBlock if the socket is not ready.
         #[allow(dead_code)]
         pub fn try_send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            self.inner.try_io(Interest::WRITABLE, || {
-                SockRef::from(&self.inner).send_to(buf, &self.peer)
-            })
+            let sent = SockRef::from(&self.inner).send_to(buf, &self.peer)?;
+            self.record_sent();
+            Ok(sent)
         }
 
         /// Send several datagrams to the peer in one `sendmmsg` syscall.
@@ -835,8 +835,9 @@ mod unix_impl {
 mod fallback_impl {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll, ready};
 
-    use socket2::Socket;
+    use socket2::{SockRef, Socket};
     use srtla_core::utils::now_ms;
     use tokio::net::UdpSocket;
 
@@ -904,6 +905,19 @@ mod fallback_impl {
             recv_udp_batch(&self.inner, buffer).await
         }
 
+        pub fn poll_recv_batch_no_addr(
+            &self,
+            cx: &mut Context<'_>,
+            buffer: &mut RecvMmsgBuffer,
+        ) -> Poll<std::io::Result<usize>> {
+            let mut read = tokio::io::ReadBuf::new(&mut buffer.buffer);
+            ready!(self.inner.poll_recv(cx, &mut read))?;
+            buffer.len = read.filled().len();
+            buffer.addr = None;
+            buffer.has_packet = true;
+            Poll::Ready(Ok(1))
+        }
+
         /// Send data to the peer.
         pub async fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
             let n = self.inner.send_to(buf, self.peer).await?;
@@ -939,7 +953,9 @@ mod fallback_impl {
         /// Try to send data without blocking.
         #[allow(dead_code)]
         pub fn try_send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            self.inner.try_send_to(buf, self.peer)
+            let sent = SockRef::from(&self.inner).send_to(buf, &self.peer.into())?;
+            self.record_sent();
+            Ok(sent)
         }
 
         /// Try to receive data without blocking.

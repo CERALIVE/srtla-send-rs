@@ -4,14 +4,14 @@ use anyhow::{Result, anyhow};
 use smallvec::SmallVec;
 use srtla_core::connection::SrtlaConnection;
 use srtla_core::registration::SrtlaRegistrationManager;
-use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 
 use super::connections::{reconnect_uplink, recover_connection};
 use super::egress_tick;
+use super::pair_registration::{Cut, PairRegistration, send_keepalive};
 use super::rehome::RehomeGate;
 use super::sequence::SequenceTracker;
-use super::uplink::{ConnIoMap, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for};
+use super::uplink::{ConnIoMap, ConnectionId, ReaderHandle, UplinkSender, restart_reader_for};
 
 pub const GLOBAL_TIMEOUT_MS: u64 = 10_000;
 
@@ -20,24 +20,73 @@ pub const GLOBAL_TIMEOUT_MS: u64 = 10_000;
 /// With the ring buffer sequence tracker, we no longer need periodic cleanup
 /// since old entries are naturally overwritten.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub async fn handle_housekeeping(
     connections: &mut SmallVec<SrtlaConnection, 4>,
     conn_io: &mut ConnIoMap,
     reg: &mut SrtlaRegistrationManager,
     seq_tracker: &mut SequenceTracker,
-    receiver_host: &str,
+    legacy_host: Option<&str>,
     classic: bool,
     now_ms: u64,
     all_failed_at: &mut Option<u64>,
     reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
-    packet_tx: &UnboundedSender<UplinkPacket>,
+    packet_tx: &UplinkSender,
     rehome: &mut RehomeGate,
+) -> Result<()> {
+    handle_housekeeping_with_pair(
+        connections,
+        conn_io,
+        reg,
+        seq_tracker,
+        legacy_host,
+        classic,
+        now_ms,
+        all_failed_at,
+        reader_handles,
+        packet_tx,
+        rehome,
+        None,
+        crate::config::CONN_TIMEOUT_MS,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_housekeeping_with_pair(
+    connections: &mut SmallVec<SrtlaConnection, 4>,
+    conn_io: &mut ConnIoMap,
+    reg: &mut SrtlaRegistrationManager,
+    seq_tracker: &mut SequenceTracker,
+    legacy_host: Option<&str>,
+    classic: bool,
+    now_ms: u64,
+    all_failed_at: &mut Option<u64>,
+    reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
+    packet_tx: &UplinkSender,
+    rehome: &mut RehomeGate,
+    mut pair: Option<&mut PairRegistration>,
+    receive_ms: u64,
 ) -> Result<()> {
     // If we're waiting on a REG2 response past the timeout, proactively retry REG1
     let current_ms = now_ms;
-    let _ = reg.clear_pending_if_timed_out(current_ms);
+    let mut protected = SmallVec::<(ConnectionId, u64), 4>::new();
+    if let (Some(pair), Some(inbox)) = (pair.as_deref_mut(), &packet_tx.pair) {
+        protected = pair.settle(
+            inbox,
+            connections,
+            conn_io,
+            reg,
+            Cut {
+                tick: true,
+                receive_ms,
+            },
+        )?;
+    } else {
+        let _ = reg.clear_pending_if_timed_out(current_ms);
+    }
 
-    if reg.is_probing() {
+    if pair.is_none() && reg.is_probing() {
         let was_probing = true;
         reg.check_probing_complete(current_ms);
         // If probing just completed, reset grace period for the selected connection
@@ -56,6 +105,10 @@ pub async fn handle_housekeeping(
 
     // housekeeping: drive registration, send keepalives
     for conn in connections.iter_mut() {
+        let retry_protected = conn_io
+            .get(&conn.conn_id)
+            .is_some_and(|io| protected.contains(&(conn.conn_id, io.socket.generation())));
+        let previous_generation = conn_io.get(&conn.conn_id).map(|io| io.socket.generation());
         // Re-resolve the egress interface by NAME and re-read the route
         // invariant before anything else touches this link's socket. A replug
         // leaves the socket holding an ifindex that no longer names the device,
@@ -68,17 +121,27 @@ pub async fn handle_housekeeping(
                 reader_handles,
                 packet_tx,
                 seq_tracker,
-                receiver_host,
+                legacy_host,
                 current_ms,
             )
             .await
                 == egress_tick::TickFlow::Skip
         {
+            if let (Some(pair), Some(inbox), Some(io)) =
+                (pair.as_deref(), &packet_tx.pair, conn_io.get(&conn.conn_id))
+                && Some(io.socket.generation()) != previous_generation
+            {
+                pair.retry_on_rebuilt(inbox, conn, io, reg, receive_ms);
+            }
             continue;
         }
 
         // Simple reconnect-on-timeout, then allow reg driver to proceed
-        if conn.is_timed_out(current_ms) {
+        let timed_out = match (pair.as_deref(), conn_io.get(&conn.conn_id)) {
+            (Some(pair), io) => pair.timed_out(conn, io, current_ms, receive_ms),
+            (None, _) => conn.is_timed_out(current_ms),
+        };
+        if !retry_protected && timed_out {
             if conn.try_begin_reconnect(current_ms) {
                 let label = conn.label.clone();
                 if conn.telemetry(current_ms).connection_established_ms == 0 {
@@ -88,22 +151,34 @@ pub async fn handle_housekeeping(
                 }
                 // Perform full socket reconnection (re-opens the socket in the
                 // I/O map; the connection itself owns no socket).
+                let mut replaced = false;
                 match conn_io.get_mut(&conn.conn_id) {
                     Some(io) => {
                         if let Err(e) =
-                            reconnect_uplink(conn, io, receiver_host, seq_tracker, current_ms).await
+                            reconnect_uplink(conn, io, legacy_host, seq_tracker, current_ms).await
                         {
+                            if pair.is_some() {
+                                io.egress.invalidate_binding();
+                            }
                             warn!("{} failed to reconnect: {}", label, e);
                             // Fall back to recovery if reconnect fails
                             recover_connection(conn, seq_tracker);
                         } else {
                             restart_reader_for(conn, io.socket.clone(), reader_handles, packet_tx);
+                            replaced = true;
                         }
                     }
                     None => {
                         warn!("{} has no I/O entry; marking for recovery", label);
                         recover_connection(conn, seq_tracker);
                     }
+                }
+
+                if let (Some(pair), Some(inbox)) = (pair.as_deref(), &packet_tx.pair) {
+                    if replaced && let Some(io) = conn_io.get(&conn.conn_id) {
+                        pair.retry_on_rebuilt(inbox, conn, io, reg, receive_ms);
+                    }
+                    continue;
                 }
 
                 match reg.pending_reg2_conn() {
@@ -141,7 +216,11 @@ pub async fn handle_housekeeping(
         if let Some(ka) = conn.housekeeping_tick(classic, current_ms)
             && let Some(io) = conn_io.get(&conn.conn_id)
         {
-            let _ = io.send_control_padded(&ka).await;
+            if let Some(inbox) = &packet_tx.pair {
+                send_keepalive(inbox, conn, io, &ka);
+            } else {
+                let _ = io.send_control_padded(&ka).await;
+            }
         }
 
         // The reader task self-heals via CONN_TIMEOUT, but a task death
@@ -160,6 +239,10 @@ pub async fn handle_housekeeping(
     // Update active connections count (matches C implementation behavior)
     // C code resets active_connections=0 then counts non-timed-out connections
     reg.update_active_connections(connections);
+
+    if pair.is_some() {
+        return Ok(());
+    }
 
     // drive registration (send REG1/REG2 as needed)
     let sends = reg.reg_driver_pending_sends(connections, current_ms);
@@ -221,19 +304,20 @@ pub async fn handle_housekeeping(
             // an attempt; `false` means nothing changed and the existing
             // behaviour below stands.
             let dead_for_ms = current_ms.saturating_sub(*failed_at);
-            if rehome
-                .try_rehome(
-                    connections,
-                    conn_io,
-                    reg,
-                    seq_tracker,
-                    reader_handles,
-                    packet_tx,
-                    receiver_host,
-                    dead_for_ms,
-                    current_ms,
-                )
-                .await
+            if let Some(receiver_host) = legacy_host
+                && rehome
+                    .try_rehome(
+                        connections,
+                        conn_io,
+                        reg,
+                        seq_tracker,
+                        reader_handles,
+                        packet_tx,
+                        receiver_host,
+                        dead_for_ms,
+                        current_ms,
+                    )
+                    .await
             {
                 // The bond now points somewhere new and is re-registering from
                 // REG1. Re-arm the timer so the fresh handshake gets a full
@@ -274,6 +358,86 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn pair_reconnect_uses_configured_receive_budget() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = peer.local_addr().unwrap();
+        let started = 1_000;
+        let received = started + srtla_core::connection::STARTUP_GRACE_MS + 1;
+        for (pair_mode, has_io, connected, age, retry) in [
+            (true, true, false, 8_999, false),
+            (true, true, false, 9_000, true),
+            (true, false, false, 8_999, false),
+            (true, false, false, 9_000, true),
+            (true, false, true, 1, true),
+            (false, true, false, 4_999, false),
+            (false, true, false, 5_000, true),
+            (false, false, true, 1, false),
+        ] {
+            let mut conn = SrtlaConnection::new_registering(1, "link".into(), remote.ip(), started);
+            if connected {
+                conn.on_registered(received);
+            } else {
+                conn.note_packet_received(received);
+            }
+            let mut connections = smallvec::smallvec![conn];
+            let mut io = if has_io {
+                let mut map = create_test_conn_io_map(&connections);
+                map.get_mut(&1).unwrap().remote = remote;
+                map
+            } else {
+                ConnIoMap::new()
+            };
+            let original = io.get(&1).map(|io| io.socket.generation());
+            let (mut tx, _rx) = create_uplink_channel();
+            let mut reg = SrtlaRegistrationManager::new();
+            if pair_mode {
+                // Keep probe selection out of this test: a REG1 send could
+                // otherwise protect the generation from the retry branch.
+                let probe_at = now_ms() + 60_000;
+                assert_eq!(reg.start_probing(&mut connections, probe_at).len(), 1);
+                connections[0].reset_startup_grace(started);
+            }
+            let mut pair = pair_mode.then(PairRegistration::default);
+            if pair_mode {
+                tx.pair = Some(std::sync::Arc::new(Default::default()));
+            }
+            let mut readers = HashMap::new();
+            let now = received + age;
+            handle_housekeeping_with_pair(
+                &mut connections,
+                &mut io,
+                &mut reg,
+                &mut SequenceTracker::new(),
+                None,
+                false,
+                now,
+                &mut None,
+                &mut readers,
+                &tx,
+                &mut RehomeGate::new(false),
+                pair.as_mut(),
+                9_000,
+            )
+            .await
+            .unwrap();
+            for (_, reader) in readers.drain() {
+                reader.handle.abort();
+                assert!(reader.handle.await.unwrap_err().is_cancelled());
+            }
+            assert_eq!(
+                connections[0].reconnection.last_reconnect_attempt_ms,
+                if retry { now } else { 0 },
+                "pair={pair_mode} has_io={has_io} connected={connected} age={age}"
+            );
+            assert_eq!(
+                io.get(&1).map(|io| io.socket.generation()) != original,
+                has_io && retry
+            );
+            assert_eq!(connections[0].connected, connected && !retry);
+        }
+    }
+
+    #[tokio::test]
     async fn dead_reader_is_restarted_for_active_connection() {
         let mut connections = smallvec::smallvec![create_test_connection().await];
         let conn_id = connections[0].conn_id;
@@ -305,7 +469,7 @@ mod tests {
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             false,
             now_ms(),
             &mut all_failed_at,
@@ -343,7 +507,7 @@ mod tests {
         // Models a stream that was established and then lost every link.
         reg.has_connected = true;
         let mut reader_handles: HashMap<ConnectionId, ReaderHandle> = HashMap::new();
-        let (packet_tx, _packet_rx) = tokio::sync::mpsc::unbounded_channel::<UplinkPacket>();
+        let (packet_tx, _packet_rx) = create_uplink_channel();
         let mut all_failed_at: Option<u64> = None;
         let mut seq_tracker = SequenceTracker::new();
 
@@ -364,7 +528,7 @@ mod tests {
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             false,
             t0,
             &mut all_failed_at,
@@ -382,7 +546,7 @@ mod tests {
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             false,
             t0 + GLOBAL_TIMEOUT_MS - 1000,
             &mut all_failed_at,
@@ -402,7 +566,7 @@ mod tests {
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             false,
             t0 + GLOBAL_TIMEOUT_MS + 1000,
             &mut all_failed_at,
@@ -481,7 +645,7 @@ mod tests {
                 &mut self.conn_io,
                 &mut self.reg,
                 &mut self.seq_tracker,
-                "rec.example.com",
+                Some("rec.example.com"),
                 false,
                 now,
                 &mut self.all_failed_at,

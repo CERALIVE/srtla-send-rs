@@ -167,6 +167,10 @@ class WorkflowAuthorityContractTests(unittest.TestCase):
             frozenset(("release",)),
         )
         self.assertEqual(release.job("release").needs, frozenset(("build-deb",)))
+        self.assertEqual(
+            release.job("release").permissions,
+            frozenset((("contents", "write"),)),
+        )
 
 
 __all__ = ("WorkflowAuthorityContractTests",)

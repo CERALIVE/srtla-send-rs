@@ -105,6 +105,9 @@ jobs:
       - name: Verify netns gate target contract
         run: bash scripts/netns_test_gate_contract_test.sh
 
+      - name: Verify binary and Debian release evidence
+        run: bash scripts/release_artifact_contract_test.sh
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -311,6 +314,14 @@ jobs:
           sudo apt-get install -y \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             libc6-dev-arm64-cross binutils-aarch64-linux-gnu pkg-config
+
+      - name: Verify both architecture release handoffs
+        if: matrix.cross
+        env:
+          PYTHONPATH: ci
+        run: |
+          python3 scripts/release_attachment_contract_test.py
+          python3 scripts/release_readback_contract_test.py
 
       - name: Build (${{ matrix.target }})
         env:

@@ -75,14 +75,20 @@ fn probe_carries_the_frozen_document_shape() {
         keys,
         [
             "bind_map",
+            "bind_map_schema_version",
             "conn_timeout_ms",
             "control_socket_jsonrpc",
             "dry_run",
             "modes",
+            "receiver_endpoint_pair",
+            "receiver_endpoint_pair_version",
             "stats_file",
         ]
     );
     assert_eq!(caps["modes"], serde_json::json!(["classic", "enhanced"]));
+    assert_eq!(caps["bind_map_schema_version"], 1);
+    assert_eq!(caps["receiver_endpoint_pair"], true);
+    assert_eq!(caps["receiver_endpoint_pair_version"], 1);
 }
 
 #[cfg(target_os = "linux")]

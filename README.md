@@ -223,13 +223,54 @@ With a mapping in place, a link's socket is bound to its interface with `SO_BIND
 
 Each `SIGHUP` reads the pair on its own task, so two reloads can overlap. A read that finishes after a newer one was applied is dropped, and the generation rule is checked against the mapping in force when a read is applied, not the one in force when it started, so an older or conflicting mapping never replaces a newer one ([ADR-003 §4.3](docs/adr/ADR-003-bind-map-contract.md#43-overlapping-reloads)).
 
+Default-route observation uses `/proc/net/route` for IPv4 (including mapped
+IPv4) and `/proc/net/ipv6_route` for native IPv6. The IPv6 entry must be up,
+not a reject route, and either unrestricted or match the source prefix.
+An unreadable table yields `unknown`. The observation does not select routes
+or prove reachability or registration.
+
+### Pinned IPv4/IPv6 receiver (local source slice)
+
+```bash
+srtla_send 5000 192.0.2.1 5001 ./ips --receiver-ipv6 2001:db8::1
+```
+
+With the option, both receiver addresses must be literals at the same receiver
+port (`1..=65535`). This does not restrict the local listener port or the legacy
+invocation. Each uplink uses the literal matching its source family; IPv4-mapped
+sources are ineligible. Startup, reload, and reconnect do not use DNS or re-home
+this pair. Without the option the positionals and legacy DNS/re-home behavior
+are unchanged. Pair `--dry-run` reports only eligible sources and, when given
+a sidecar, derives both lists from a single fully validated generation.
+
+Pair registration waits for a receiver reply to a request sent on the current
+socket. A nonempty pair that cannot register or recover exits with
+`receiver_pair_no_usable_ipv4_or_ipv6_links`; socket retries do not extend the
+deadline. Pair mode uses `--conn-timeout-ms` and `set_conn_timeout` for REG1
+eligibility and reconnect decisions even when the encoder is idle. After
+registration, only verified receiver replies renew pair liveness. A mapped or
+pinned-pair reload keeps the installed links if any required new socket fails
+to bind. Startup and reload report only installed links. The whole-bond
+recovery window is still ten seconds. The sender rechecks that cutoff at
+reload commit. Only a reload resolved before expiry can earn one five-second
+handoff, and only by installing a new socket path. Empty startup still waits
+for sources. See [ADR-005](docs/adr/ADR-005-receiver-endpoint-pair.md) for the
+registration contract.
+
+Only `get_stats` can report `socket_binding_current` for an installed mapped
+socket. This local observation can be revoked. It does not prove receiver
+registration or peer liveness, or guarantee that the binding will stay valid.
+See [ADR-004](docs/adr/ADR-004-control-dialect.md). This source slice is not
+shippable. The exact tree still needs full gate verification, and device,
+carrier, and release qualification are still required.
+
 ### Capability probe
 
 A supervisor has to decide **before spawning** whether the installed binary understands the optional flags. `--capabilities-json` answers that:
 
 ```bash
 $ srtla_send --capabilities-json
-{"schema_version":1,"binary":"srtla_send","version":"4.2.0","capabilities":{"bind_map":true,"stats_file":true,"dry_run":true,"control_socket_jsonrpc":true,"conn_timeout_ms":true,"modes":["classic","enhanced"]}}
+{"schema_version":1,"binary":"srtla_send","version":"4.2.0","capabilities":{"bind_map":true,"stats_file":true,"dry_run":true,"control_socket_jsonrpc":true,"conn_timeout_ms":true,"modes":["classic","enhanced"],"bind_map_schema_version":1,"receiver_endpoint_pair":true,"receiver_endpoint_pair_version":1}}
 ```
 
 The `get_capabilities` JSON-RPC method on `--control-socket` returns the same document plus a `methods` array. A binary that predates the flag rejects it with a usage error and a non-zero exit; callers treat **any** non-zero exit, unparseable output, or timeout as "no support" and fall back to the plain spawn. See [ADR-004](docs/adr/ADR-004-control-dialect.md).
@@ -252,11 +293,25 @@ The control dialect is upstream's JSON-RPC 2.0 exactly as documented in [docs/CO
 Two workflows, both on the pinned nightly:
 
 - `ci.yml` (push and PR): formatting, clippy with warnings as errors, the bounded test suite, `cargo audit` and `cargo deny`, upstream's stable/beta/Windows/macOS lanes, a blocking **Loom** lane over the subscription hub (`RUSTFLAGS="--cfg loom" cargo test --test subscription_loom`, 2 tests), a blocking **Miri** lane over the eight pure pointer-logic tests in `src/net/batch_recv.rs`, and a `.deb` build matrix for `arm64` and `amd64` so a packaging break is caught before any tag.
-- `release.yml` (tag `v*`): the same gate, then both `.deb`s built inside `debian:bookworm-slim` with a **`GLIBC_2.36`** ceiling check on each binary (Debian 12 is the device image), attached to the GitHub release with their `.sha256` files.
+- `release.yml` (tag `v*`): the Rust test, Loom, and Miri gates first, then both `.deb`s built inside `debian:bookworm-slim` with a **`GLIBC_2.36`** ceiling check on each binary (Debian 12 is the device image).
+
+The release workflow defines exactly six assets [EXISTS]:
+
+| Build artifact | Release files |
+|---|---|
+| `srtla-arm64-deb` | `srtla_<version>_arm64.deb`, `srtla_arm64.deb.sha256`, `srtla_arm64.manifest.json` |
+| `srtla-amd64-deb` | `srtla_<version>_amd64.deb`, `srtla_amd64.deb.sha256`, `srtla_amd64.manifest.json` |
+
+Each build leg passes its manifest's SHA-256 as a separate job output, independent of the downloaded files. Before attachment, the release job checks those digests and verifies the tag, peeled source commit, package, checksum, ELF/ABI, and runtime closure. It refuses an existing release or draft for the tag. Before the stable `apt-reindex` dispatch for `srtla`, it requires a finalized release, matching server-reported SHA-256 digests for all six uploaded assets, and a still-matching peeled tag. This is an **as-of-dispatch** check, not an immutability or APT delivery guarantee: APT fetches by tag later. See the [packaging contract](docs/agents/ci-packaging.md) and [offline fixture commands](docs/agents/build-gate.md#offline-release-fixtures).
 
 The package is **`srtla`**, the binary installs at `/usr/bin/srtla_send`, and the artifact is named `srtla_<version>_<arch>.deb` (`srtla_4.2.0_arm64.deb`, `srtla_4.2.0_amd64.deb`). `ci/build-deb.sh` is the single source of truth for that metadata and re-runs the device image builder's fetch glob against the real filename as a self-test. A release tag must be `v<version>` with the version taken from `Cargo.toml`. File modes inside the package do not depend on the caller's umask, as long as it leaves the owner's own permissions (as `022` and `077` do).
 
-Privileged network-namespace tests (`tests/netns_*.rs`, including the duplicate-IP twin-modem scenarios in `tests/netns_twin.rs`) self-skip on ordinary runners and are run locally through `scripts/netns_test_gate.sh`, which runs every `tests/netns_*.rs` target, one test at a time. Each target runs in its own systemd user scope; if it fails or exceeds its time budget, the gate kills that scope and removes the network namespaces the run left behind, and nothing from any other run.
+Privileged network-namespace tests (`tests/netns_*.rs`, including the duplicate-IP twin-modem scenarios in `tests/netns_twin.rs`) self-skip on ordinary runners and are run locally through `scripts/netns_test_gate.sh`, which runs every `tests/netns_*.rs` target, one test at a time.
+Each target runs in its own systemd user scope. If the target fails or times out,
+the gate attempts to stop only that scope. Once it confirms the scope is empty,
+it deletes only namespaces the run recorded as created whose identity still
+matches the record and which it confirms are empty. The gate reports what it
+could not clean up; see the [build gate's cleanup caveats](docs/agents/build-gate.md).
 The stall-gate fixture lowers `--stall-min-in-flight` to 8 and waits for both links to leave Warming, so the silence pull no longer depends on the dead link reaching the default 32-packet backlog.
 ACKs for retransmitted sequences retain delivery/accounting effects but do not sample RTT, because a sequence ACK cannot identify which copy arrived; a probe samples RTT only when its link has sent that sequence once.
 The wire-loss fixture holds the real SRT caller at 4 Mbps below either 6 Mbps path; each link must clear both its original absolute floor and a share of the bond.
@@ -350,7 +405,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"set_mode","params":{"mode":"classic"}}' 
 - `set_stall_deselect { "enabled": bool }`
 - `set_conn_timeout { "ms": u64 }` returns the applied value, clamped to 1000..=60000
 - `get_status` returns the full config snapshot and priority-sidecar counters
-- `get_stats` returns per-link telemetry JSON
+- `get_stats` returns per-link telemetry JSON. Known mapped socket bindings also report `socket_binding_current`, even before registration. This is the sender's latest observation, not a connectivity check; it is not included in the stats file or subscription.
 - `subscribe` / `unsubscribe` to a topic (`stats` or `priority.window`) for streamed updates
 
 Keyframe priority hints travel on a dedicated UDP sidecar, not the control socket. See [docs/KEYFRAME_PRIORITY.md](docs/KEYFRAME_PRIORITY.md).

@@ -875,6 +875,11 @@ impl LinkCcController {
         Self::default()
     }
 
+    /// Forget estimates for a path whose installed socket was retired.
+    pub fn forget_path(&mut self, conn_id: u64) {
+        self.per_conn.remove(&conn_id);
+    }
+
     /// Update each connection's CC state from the latest signals.
     /// Returns a per-conn snapshot map keyed by `conn_id` for stats
     /// emission.

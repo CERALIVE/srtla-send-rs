@@ -6,6 +6,9 @@ mod housekeeping;
 mod links;
 mod no_link_log;
 mod packet_handler;
+mod pair_receipts;
+mod pair_registration;
+mod receiver;
 mod rehome;
 mod reload;
 pub(crate) use reload::{normalise_link_weights, parse_ip_line};
@@ -22,6 +25,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 pub(crate) use client_dedup::ClientDedup;
 use client_pin::ClientPin;
+use connections::dial_links;
 // Re-export connection management functions for tests
 pub use connections::{
     PendingConnectionChanges, apply_connection_changes, create_connections_from_ips,
@@ -29,7 +33,6 @@ pub use connections::{
 };
 // Re-export public items used by tests
 pub use housekeeping::GLOBAL_TIMEOUT_MS;
-use housekeeping::handle_housekeeping;
 // ADR-003: where the uplink set comes from (legacy ips file, or the bind-map
 // pair read).
 #[allow(unused_imports)]
@@ -52,6 +55,7 @@ pub(crate) use packet_handler::{
 use packet_handler::{
     drain_packet_queue, flush_all_batches_at, handle_srt_datagram, handle_uplink_packet_at,
 };
+pub use receiver::{ReceiverEndpoint, ReceiverEndpointError, ReceiverPair};
 pub use rehome::{REHOME_MIN_INTERVAL_MS, RehomeGate};
 pub use sequence::{SEQ_TRACKING_SIZE, SEQUENCE_TRACKING_MAX_AGE_MS, SequenceTracker};
 use smallvec::SmallVec;
@@ -84,6 +88,71 @@ use crate::stats::SharedStats;
 
 pub const HOUSEKEEPING_INTERVAL_MS: u64 = 1000;
 const STATUS_LOG_INTERVAL_MS: u64 = 30_000;
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn mapped_startup_publishes_only_after_bind_selection() {
+    use std::sync::Mutex;
+
+    use crate::net::{SourceIpBinder, UplinkBinder};
+
+    struct ObserveBinds {
+        stats: SharedStats,
+        states: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl UplinkBinder for ObserveBinds {
+        fn bind(&self, socket: &socket2::Socket, ip: IpAddr) -> anyhow::Result<()> {
+            let mut states = self.states.lock().unwrap();
+            states.push(self.stats.get().bind_map.bind_map_status.state);
+            anyhow::ensure!(states.len() != 2, "scripted startup bind failure");
+            SourceIpBinder.bind(socket, ip)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ips = dir.path().join("ips");
+    let sidecar = dir.path().join("map");
+    std::fs::write(&ips, "127.0.0.1\n127.0.0.2\n").unwrap();
+    std::fs::write(&sidecar, "{").unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = peer.local_addr().unwrap().port();
+    let shared = SharedStats::new();
+    let states = Arc::new(Mutex::new(Vec::new()));
+    let binder = Arc::new(ObserveBinds {
+        stats: shared.clone(),
+        states: states.clone(),
+    });
+    let observed = shared.clone();
+    let snapshot = {
+        let sender = run_sender_with_receiver(
+            0,
+            "127.0.0.1".parse().unwrap(),
+            ReceiverEndpoint::parse("127.0.0.1", port, Some("::1")).unwrap(),
+            ips.to_str().unwrap(),
+            sidecar.to_str(),
+            DynamicConfig::new(),
+            shared,
+            srtla_core::priority::CriticalWindow::new(),
+            crate::subscriptions::SubscriptionHub::new(),
+            binder,
+            ShutdownHooks::new(),
+        );
+        tokio::pin!(sender);
+        let mut packet = [0; 300];
+        let (_, from) = tokio::select! {
+            result = &mut sender => panic!("sender returned before its first probe: {result:?}"),
+            probe = time::timeout(Duration::from_secs(3), peer.recv_from(&mut packet)) => {
+                probe.unwrap().unwrap()
+            }
+        };
+        assert_eq!(from.ip(), std::net::Ipv4Addr::LOCALHOST);
+        observed.get()
+    };
+    assert_eq!(*states.lock().unwrap(), ["absent", "absent"]);
+    assert_eq!(snapshot.bind_map.bind_map_status.state, "degraded");
+    assert_eq!(snapshot.total_links, 1);
+    assert_eq!(snapshot.links[0].ip, std::net::Ipv4Addr::LOCALHOST);
+}
 
 /// Cleanup callbacks run exactly once when the sender returns.
 ///
@@ -145,8 +214,44 @@ pub async fn run_sender_with_config(
     critical_window: srtla_core::priority::CriticalWindow,
     subscription_hub: crate::subscriptions::SubscriptionHub,
     binder: std::sync::Arc<dyn crate::net::UplinkBinder>,
+    on_shutdown: ShutdownHooks,
+) -> Result<()> {
+    run_sender_with_receiver(
+        local_srt_port,
+        listen_addr,
+        ReceiverEndpoint::Legacy {
+            host: receiver_host,
+            port: receiver_port,
+        },
+        ips_file,
+        bind_map,
+        config,
+        shared_stats,
+        critical_window,
+        subscription_hub,
+        binder,
+        on_shutdown,
+    )
+    .await
+}
+
+/// Run the canonical sender loop with an already parsed receiver.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sender_with_receiver(
+    local_srt_port: u16,
+    listen_addr: IpAddr,
+    receiver: ReceiverEndpoint<'_>,
+    ips_file: &str,
+    bind_map: Option<&str>,
+    config: DynamicConfig,
+    shared_stats: SharedStats,
+    critical_window: srtla_core::priority::CriticalWindow,
+    subscription_hub: crate::subscriptions::SubscriptionHub,
+    binder: Arc<dyn crate::net::UplinkBinder>,
     mut on_shutdown: ShutdownHooks,
 ) -> Result<()> {
+    let (receiver_host, receiver_port) = receiver.host_port();
+    let legacy_host = receiver.legacy_host();
     info!(
         "starting srtla_send: local_srt_port={}, receiver={}:{}, ips_file={}, mode={}",
         local_srt_port,
@@ -234,14 +339,14 @@ pub async fn run_sender_with_config(
     // uplinks, start with an EMPTY pool, and wait for a SIGHUP reload. CeraUI
     // writes the IP file and signals the sender only once interfaces appear, so
     // exiting here would crash-loop the device before the first modem is up.
-    let links = match unless_shutdown!(link_source.startup()) {
-        Ok(links) => links,
+    let startup = match unless_shutdown!(link_source.prepare_startup()) {
+        Ok(startup) => startup,
         Err(e) => {
             warn!("ips file unreadable at startup ({e:#}); starting with an empty uplink pool");
-            SmallVec::new()
+            links::ResolvedLinks::default()
         }
     };
-    shared_stats.set_bind_map(link_source.report().clone());
+    let links = &startup.links;
     debug!(
         "uplinks loaded: {}",
         links
@@ -261,35 +366,66 @@ pub async fn run_sender_with_config(
     // receiver instance. A failed lookup is not fatal, for the same reason an
     // empty ips file is not: no uplink is dialed, and the next SIGHUP reload
     // looks the receiver up again.
-    let answers = if links.is_empty() {
-        SmallVec::new()
-    } else {
-        match unless_shutdown!(resolve_remote_all(receiver_host, receiver_port)) {
-            Ok(answers) => answers,
-            Err(e) => {
-                warn!(
-                    "could not resolve receiver {receiver_host} at startup ({e:#}); no uplink \
-                     dialed, waiting for SIGHUP reload"
-                );
-                SmallVec::new()
+    let answers = match receiver {
+        ReceiverEndpoint::Legacy { host, port } if !links.is_empty() => {
+            match unless_shutdown!(resolve_remote_all(host, port)) {
+                Ok(answers) => answers,
+                Err(e) => {
+                    warn!(
+                        "could not resolve receiver {receiver_host} at startup ({e:#}); no uplink \
+                         dialed, waiting for SIGHUP reload"
+                    );
+                    SmallVec::new()
+                }
             }
         }
+        ReceiverEndpoint::Legacy { .. } | ReceiverEndpoint::Pair(_) => SmallVec::new(),
     };
-    let mut connections = unless_shutdown!(create_connections_from_links(
-        &links,
-        &answers,
-        receiver_host,
-        receiver_port,
-        &binder,
-        &mut conn_io,
-    ));
+    let mut connections =
+        unless_shutdown!(dial_links(links, &answers, receiver, &binder, &mut conn_io));
+    if matches!(receiver, ReceiverEndpoint::Pair(_)) && !links.is_empty() && connections.is_empty()
+    {
+        return Err(ReceiverEndpointError::NoUsableLinks.into());
+    }
+    if link_source.is_mapped() {
+        link_source.commit(startup, installed_specs(&connections, &conn_io));
+    }
+    if link_source.is_mapped() || matches!(receiver, ReceiverEndpoint::Pair(_)) {
+        shared_stats.publish(
+            &connections,
+            &config.snapshot(),
+            None,
+            None,
+            |conn| link_publication(conn, &conn_io),
+            Some(link_source.report()),
+        );
+    }
+    connections
+        .iter()
+        .for_each(connections::log_installed_uplink);
 
     let mut reg = SrtlaRegistrationManager::new();
+    let (mut packet_tx, mut packet_rx) = create_uplink_channel();
+    let mut pair_registration = match receiver {
+        ReceiverEndpoint::Legacy { .. } => None,
+        ReceiverEndpoint::Pair(_) => {
+            packet_tx.pair = Some(Arc::new(pair_receipts::PairInbox::default()));
+            Some(pair_registration::PairRegistration::default())
+        }
+    };
 
     // Probing bootstraps the connection group. With an empty pool there is
     // nothing to probe, so it stays NotStarted and is restarted once a SIGHUP
     // reload populates the pool (see the queued-changes block in the main loop).
-    if !connections.is_empty() {
+    if let Some(pair) = &mut pair_registration {
+        pair.start_pool(
+            packet_tx.pair.as_deref(),
+            &mut connections,
+            &conn_io,
+            &mut reg,
+        )
+        .await;
+    } else if !connections.is_empty() {
         let probes = reg.start_probing(&mut connections, srtla_core::utils::now_ms());
         for (conn_id, pkt) in probes {
             if let Some(io) = conn_io.get(&conn_id) {
@@ -298,7 +434,6 @@ pub async fn run_sender_with_config(
         }
     }
 
-    let (packet_tx, mut packet_rx) = create_uplink_channel();
     let mut reader_handles: HashMap<ConnectionId, ReaderHandle> = HashMap::new();
     sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
 
@@ -347,7 +482,8 @@ pub async fn run_sender_with_config(
     // to a genuinely new address. `--no-rehome` turns it off entirely.
     let mut rehome = RehomeGate::new(config.rehome_on_failure());
     let receiver_resolver = crate::net::DnsResolver;
-    let mut pending_changes: Option<PendingConnectionChanges> = None;
+    #[cfg(unix)]
+    let mut pending_changes: Option<(u64, SmallVec<crate::net::UplinkSpec, 4>)> = None;
     // Weak-link classifier. Its per-link `weak` verdict is consumed by
     // Enhanced selection as an admission gate.
     let mut weak_link_filter = srtla_core::selection::classifier::WeakLinkFilter::new();
@@ -357,30 +493,173 @@ pub async fn run_sender_with_config(
 
     // Answers from the off-loop ADR-003 pair read a SIGHUP spawns.
     #[cfg(unix)]
-    let (bind_map_tx, mut bind_map_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(u64, links::PairReadResult)>();
+    let (bind_map_tx, mut bind_map_rx) = tokio::sync::mpsc::unbounded_channel::<QueuedMap>();
+    #[cfg(unix)]
+    let mut pending_map = None;
 
     // Main loop - run housekeeping frequently like C version
     // Run housekeeping once before entering the main event loop so we start in a clean state.
     {
         let classic = config.mode().is_classic();
-        if let Err(err) = handle_housekeeping(
+        if let Err(err) = housekeeping::handle_housekeeping_with_pair(
             &mut connections,
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
-            receiver_host,
+            legacy_host,
             classic,
             srtla_core::utils::now_ms(),
             &mut all_failed_at,
             &mut reader_handles,
             &packet_tx,
             &mut rehome,
+            pair_registration.as_mut(),
+            config.snapshot().conn_timeout_ms,
         )
         .await
         {
+            if pair_registration.is_some() {
+                on_shutdown.run();
+                return Err(err);
+            }
             warn!("initial housekeeping failed: {err}");
         }
+    }
+
+    // Both service cuts use the same transaction. A terminal cut may drain
+    // completed reads, but may not wait for one or publish diagnostics alone.
+    macro_rules! reconcile_reload {
+        ($receive_ms:expr, $expired:expr) => {
+            'reconcile: {
+                let mut admit = |connections: &mut [srtla_core::connection::SrtlaConnection],
+                                 io: &ConnIoMap,
+                                 reg: &mut SrtlaRegistrationManager,
+                                 resolved_at,
+                                 has_new_path| {
+                    if let (Some(pair), Some(inbox)) = (&mut pair_registration, &packet_tx.pair) {
+                        pair.admit_reload_at(
+                            inbox,
+                            connections,
+                            io,
+                            reg,
+                            $receive_ms,
+                            resolved_at,
+                            has_new_path,
+                            srtla_core::utils::now_ms,
+                        )
+                    } else {
+                        Ok(false)
+                    }
+                };
+                #[cfg(unix)]
+                collect_reload_reads(&mut pending_map, &mut bind_map_rx);
+                #[cfg(unix)]
+                let mut mapped_candidate = pending_map.take().and_then(|queued| {
+                    let at = queued.resolved_at;
+                    link_source
+                        .prepare_reload(queued.order, queued.read)
+                        .map(|candidate| (at, candidate))
+                });
+                #[cfg(not(unix))]
+                let mut mapped_candidate: Option<(u64, links::ResolvedLinks)> = None;
+                #[cfg(unix)]
+                let queued = if let Some((at, candidate)) = &mapped_candidate {
+                    Some((*at, candidate.links.clone()))
+                } else if !link_source.is_mapped() {
+                    pending_changes.take()
+                } else {
+                    None
+                };
+                #[cfg(not(unix))]
+                let queued: Option<(u64, SmallVec<crate::net::UplinkSpec, 4>)> = None;
+                if let Some((resolved_at, new_links)) = queued {
+                    #[cfg(unix)]
+                    let mut current_order = || {
+                        reload_still_current(
+                            link_source.reload_order(),
+                            &mut pending_map,
+                            &mut bind_map_rx,
+                        )
+                    };
+                    #[cfg(not(unix))]
+                    let current_order = || true;
+                    if link_source.is_mapped() && new_links.is_empty() {
+                        let current = current_order();
+                        if let Err(err) =
+                            admit(&mut connections, &conn_io, &mut reg, resolved_at, false)
+                        {
+                            break 'reconcile Err(err);
+                        }
+                        if current && let Some((_, candidate)) = mapped_candidate.take() {
+                            link_source.publish_diagnostics(candidate);
+                        }
+                        break 'reconcile Ok(false);
+                    }
+                    shared_stats.bank_session_bytes(&connections);
+                    let result = connections::apply_reload(
+                        &mut connections,
+                        &mut conn_io,
+                        &new_links,
+                        receiver,
+                        &mut last_selected_idx,
+                        &mut seq_tracker,
+                        &binder,
+                        &receiver_resolver,
+                        &mut reg,
+                        link_source.is_mapped(),
+                        current_order,
+                        |connections, io, reg, new| admit(connections, io, reg, resolved_at, new),
+                    )
+                    .await;
+                    if let Ok(Some(result)) = result {
+                        if let Some((_, candidate)) = mapped_candidate.take() {
+                            link_source.commit(candidate, installed_specs(&connections, &conn_io));
+                        }
+                        for id in result.retired {
+                            if let Some(reader) = reader_handles.remove(&id) {
+                                reader.handle.abort();
+                            }
+                            weak_link_filter.forget_path(id);
+                            link_cc_controller.forget_path(id);
+                        }
+                        info!("connection changes applied successfully");
+                        sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
+                        if let (Some(pair), Some(inbox)) = (&mut pair_registration, &packet_tx.pair)
+                        {
+                            if !pair
+                                .start_pool(Some(inbox), &mut connections, &conn_io, &mut reg)
+                                .await
+                            {
+                                pair.reload_installed(
+                                    inbox,
+                                    &mut connections,
+                                    &conn_io,
+                                    &mut reg,
+                                    &mut seq_tracker,
+                                    &result.installed,
+                                    result.handoff,
+                                    $receive_ms,
+                                );
+                            }
+                        } else if !connections.is_empty() {
+                            let probes =
+                                reg.start_probing(&mut connections, srtla_core::utils::now_ms());
+                            for (conn_id, pkt) in probes {
+                                if let Some(io) = conn_io.get(&conn_id) {
+                                    let _ = io.send_control_padded(&pkt).await;
+                                }
+                            }
+                        }
+                        break 'reconcile Ok(true);
+                    } else if let Err(err) = result {
+                        break 'reconcile Err(err);
+                    }
+                } else if !$expired {
+                    break 'reconcile Ok(false);
+                }
+                admit(&mut connections, &conn_io, &mut reg, 0, false).map(|_| false)
+            }
+        };
     }
 
     // Use a macro to avoid duplicating the event loop for Unix/non-Unix
@@ -399,6 +678,24 @@ pub async fn run_sender_with_config(
                 }
 
                 tokio::select! {
+                    _ = pair_registration::wake(&packet_tx), if pair_registration.is_some() => {
+                        let cut = pair_registration::Cut {
+                            tick: false,
+                            receive_ms: config.snapshot().conn_timeout_ms,
+                        };
+                        if let (Some(pair), Some(inbox)) = (&mut pair_registration, &packet_tx.pair)
+                            && pair.settle(inbox, &mut connections, &conn_io, &mut reg, cut).is_err()
+                        {
+                            if let Err(err) = reconcile_reload!(cut.receive_ms, true) {
+                                on_shutdown.run();
+                                return Err(err);
+                            }
+                            shared_stats.publish(
+                                &connections, &config.snapshot(), None, None,
+                                |conn| link_publication(conn, &conn_io), Some(link_source.report()),
+                            );
+                        }
+                    }
                     res = crate::net::recv_udp_batch(&local_listener, &mut local_recv_buf) => {
                         match res {
                             Ok(count) if count > 0 => {
@@ -483,20 +780,29 @@ pub async fn run_sender_with_config(
                     _ = housekeeping_timer.tick() => {
                         let classic = config.mode().is_classic();
                         let tick_now_ms = srtla_core::utils::now_ms();
-                        if let Err(err) = handle_housekeeping(
+                        let receive_ms = config.snapshot().conn_timeout_ms;
+                        let settlement = housekeeping::handle_housekeeping_with_pair(
                             &mut connections,
                             &mut conn_io,
                             &mut reg,
                             &mut seq_tracker,
-                            receiver_host,
+                            legacy_host,
                             classic,
                             tick_now_ms,
                             &mut all_failed_at,
                             &mut reader_handles,
                             &packet_tx,
                             &mut rehome,
-                        ).await {
+                            pair_registration.as_mut(),
+                            receive_ms,
+                        ).await;
+                        let expired = pair_registration.is_some() && settlement.is_err();
+                        if pair_registration.is_none() && let Err(err) = settlement {
                             warn!("housekeeping failed: {err}");
+                        }
+                        if let Err(err) = reconcile_reload!(receive_ms, expired) {
+                            on_shutdown.run();
+                            return Err(err);
                         }
 
                         // Run the weak-link classifier and per-link CC
@@ -522,12 +828,13 @@ pub async fn run_sender_with_config(
                                 loss_degraded: cc_snap.map(|s| s.loss_degraded).unwrap_or(false),
                             });
                         }
-                        shared_stats.update(
+                        shared_stats.publish(
                             &connections,
                             &housekeeping_snap,
                             Some(&classification),
                             Some(&link_cc_snapshots),
-                            Some(&link_identities(&connections, &conn_io)),
+                            |conn| link_publication(conn, &conn_io),
+                            Some(link_source.report()),
                         );
 
                         // Fan the fresh snapshot out to any `stats` subscribers
@@ -536,42 +843,6 @@ pub async fn run_sender_with_config(
                         if subscription_hub.has_subscribers() {
                             let snap = shared_stats.get();
                             subscription_hub.publish_serialize("stats", &snap).await;
-                        }
-
-                        if let Some(changes) = pending_changes.take()
-                            && let Some(new_links) = changes.new_links
-                        {
-                            info!("applying queued connection changes: {} uplinks", new_links.len());
-                            apply_connection_changes(
-                                &mut connections,
-                                &mut conn_io,
-                                &new_links,
-                                &changes.receiver_host,
-                                changes.receiver_port,
-                                &mut last_selected_idx,
-                                &mut seq_tracker,
-                                &binder,
-                                &receiver_resolver,
-                                &mut reg,
-                            ).await;
-                            info!("connection changes applied successfully");
-                            sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
-                            // Bootstrap registration when a reload populated an
-                            // empty pool. `start_probing` self-guards (no-op once
-                            // probing has begun), so this only fires on the
-                            // empty-pool -> first-uplinks transition and never
-                            // disturbs an established bond's reload.
-                            if !connections.is_empty() {
-                                let probes = reg.start_probing(
-                                    &mut connections,
-                                    srtla_core::utils::now_ms(),
-                                );
-                                for (conn_id, pkt) in probes {
-                                    if let Some(io) = conn_io.get(&conn_id) {
-                                        let _ = io.send_control_padded(&pkt).await;
-                                    }
-                                }
-                            }
                         }
 
                         status_elapsed_ms = status_elapsed_ms.saturating_add(HOUSEKEEPING_INTERVAL_MS);
@@ -622,7 +893,8 @@ pub async fn run_sender_with_config(
             if let Some(read) = link_source.begin_reload() {
                 let tx = bind_map_tx.clone();
                 tokio::spawn(async move {
-                    let _ = tx.send(read.run().await);
+                    let (order, read) = read.run().await;
+                    let _ = tx.send(QueuedMap { order, read, resolved_at: srtla_core::utils::now_ms() });
                 });
             } else {
                 // Legacy reload guard: refuse a reload that resolves to zero
@@ -636,11 +908,8 @@ pub async fn run_sender_with_config(
                                 "ips file has an invalid entry starting at line {line}; applying valid IPs only"
                             );
                         }
-                        pending_changes = Some(PendingConnectionChanges {
-                            new_links: Some(specs_from_ips(&ips, &weights)),
-                            receiver_host: receiver_host.to_string(),
-                            receiver_port,
-                        });
+                        let links = specs_from_ips(&ips, &weights);
+                        pending_changes = Some((srtla_core::utils::now_ms(), links));
                         info!(
                             "uplink IP changes queued for next processing cycle: {}",
                             describe_weights(&ips, &weights)
@@ -670,27 +939,8 @@ pub async fn run_sender_with_config(
             )
             .await;
         }
-        Some((order, read)) = bind_map_rx.recv() => {
-            match link_source.adopt_reload(order, read) {
-                None => info!("bind-map reload finished after a newer one; ignoring it"),
-                Some(new_links) => {
-                    shared_stats.set_bind_map(link_source.report().clone());
-                    if new_links.is_empty() {
-                        // Every degraded arm that still has something to run returns a
-                        // non-empty set, so an empty one means the ips file itself was
-                        // unusable. Tearing down a live bond for that would be worse
-                        // than ignoring the reload.
-                        warn!("bind-map reload produced no usable uplinks; keeping current connections");
-                    } else {
-                        pending_changes = Some(PendingConnectionChanges {
-                            new_links: Some(new_links),
-                            receiver_host: receiver_host.to_string(),
-                            receiver_port,
-                        });
-                        info!("uplink changes queued for next processing cycle");
-                    }
-                }
-            }
+        Some(queued) = bind_map_rx.recv() => {
+            queue_reload_read(&mut pending_map, queued);
         }
         _ = sigterm.recv() => {
             info!("received SIGTERM - shutting down");
@@ -708,29 +958,184 @@ pub async fn run_sender_with_config(
     event_loop! {}
 }
 
-/// The ADR-003 identity echo for every live uplink, keyed by `conn_id`.
-///
-/// Built from the I/O map rather than the connections themselves: `iface` and
-/// `link_id` are facts about the socket, and the pure core deliberately does
-/// not carry them. An unmapped link contributes an entry with both `None`, so
-/// its telemetry record omits both keys entirely.
-fn link_identities(
+#[cfg(unix)]
+struct QueuedMap {
+    order: u64,
+    read: links::PairReadResult,
+    resolved_at: u64,
+}
+
+#[cfg(all(test, unix))]
+impl QueuedMap {
+    fn prepare(self, source: &mut LinkSource, cutoff: Option<u64>) -> Option<links::ResolvedLinks> {
+        if cutoff.is_some_and(|until| self.resolved_at >= until) {
+            return None;
+        }
+        source.prepare_reload(self.order, self.read)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn mapped_handoff_only_considers_reads_resolved_before_the_cut() {
+    let mut source = LinkSource::new(&SenderPaths {
+        ips_file: "ips",
+        bind_map: Some("map"),
+    });
+    let queued = |resolved_at| QueuedMap {
+        order: 1,
+        resolved_at,
+        read: Err(crate::bind_map::BindMapError::Unreadable {
+            path: "ips".into(),
+            detail: "fixture".into(),
+        }),
+    };
+    assert!(queued(101).prepare(&mut source, Some(100)).is_none());
+    assert!(queued(100).prepare(&mut source, Some(100)).is_none());
+    assert_eq!(source.reload_order(), Some(0));
+    assert!(queued(99).prepare(&mut source, Some(100)).is_some());
+    assert_eq!(source.reload_order(), Some(1));
+    assert!(queued(99).prepare(&mut source, Some(100)).is_none());
+}
+
+#[cfg(unix)]
+fn queue_reload_read(pending: &mut Option<QueuedMap>, answer: QueuedMap) {
+    if pending
+        .as_ref()
+        .is_none_or(|queued| queued.order < answer.order)
+    {
+        *pending = Some(answer);
+    }
+}
+
+#[cfg(unix)]
+fn collect_reload_reads(
+    pending: &mut Option<QueuedMap>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedMap>,
+) {
+    while let Ok(answer) = rx.try_recv() {
+        queue_reload_read(pending, answer);
+    }
+}
+
+#[cfg(unix)]
+fn reload_still_current(
+    settled_order: Option<u64>,
+    pending: &mut Option<QueuedMap>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedMap>,
+) -> bool {
+    collect_reload_reads(pending, rx);
+    match (settled_order, pending) {
+        (Some(order), Some(queued)) => queued.order <= order,
+        _ => true,
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn queued_failed_read_vetoes_an_already_staged_pool() {
+    use connections::apply_receiver_changes;
+    use srtla_core::connection::SrtlaConnection;
+
+    use crate::bind_map::BindMapError;
+    use crate::net::{SourceIpBinder, UplinkBinder, UplinkSpec};
+
+    let receiver = ReceiverEndpoint::parse("127.0.0.1", 9, Some("::1")).unwrap();
+    let binder: Arc<dyn UplinkBinder> = Arc::new(SourceIpBinder);
+    let mut io = ConnIoMap::new();
+    let old = UplinkSpec::unmapped("127.0.0.1".parse().unwrap());
+    let mut pool: SmallVec<SrtlaConnection, 4> =
+        dial_links(&[old], &[], receiver, &binder, &mut io).await;
+    let old_id = pool[0].conn_id;
+    let old_socket = io[&old_id].socket.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut queued = None;
+    let failure = || {
+        Err(BindMapError::Unreadable {
+            path: "ips".into(),
+            detail: "scripted".into(),
+        })
+    };
+    let mut checked = false;
+    let (logs, _capture) = test_log::capture();
+    let rejected = apply_receiver_changes(
+        &mut pool,
+        &mut io,
+        &[UplinkSpec::unmapped("127.0.0.2".parse().unwrap())],
+        receiver,
+        &mut None,
+        &mut SequenceTracker::new(),
+        &binder,
+        &*crate::net::StubResolver::new(vec![]),
+        &mut SrtlaRegistrationManager::new(),
+        true,
+        || {
+            // A newer failed read arrived while the old outcome was staging;
+            // an even older completion arrives last.
+            tx.send(QueuedMap {
+                order: 3,
+                read: failure(),
+                resolved_at: 0,
+            })
+            .unwrap();
+            tx.send(QueuedMap {
+                order: 1,
+                read: failure(),
+                resolved_at: 0,
+            })
+            .unwrap();
+            checked = true;
+            reload_still_current(Some(2), &mut queued, &mut rx)
+        },
+    )
+    .await;
+    assert!(checked && rejected.is_none());
+    assert_eq!(queued.unwrap().order, 3);
+    assert_eq!(pool[0].conn_id, old_id);
+    assert!(Arc::ptr_eq(&io[&old_id].socket, &old_socket));
+    assert_eq!(io.len(), 1);
+    let trace = logs.text();
+    assert!(!trace.contains("added uplink"), "{trace}");
+}
+
+#[cfg(test)]
+mod test_log;
+
+#[cfg(all(test, target_os = "linux"))]
+mod binding_stats_tests;
+
+fn installed_specs(
     connections: &[srtla_core::connection::SrtlaConnection],
     conn_io: &ConnIoMap,
-) -> HashMap<ConnectionId, crate::stats::LinkIdentity> {
+) -> SmallVec<crate::net::UplinkSpec, 4> {
     connections
         .iter()
-        .filter_map(|conn| {
-            let io = conn_io.get(&conn.conn_id)?;
-            Some((
-                conn.conn_id,
-                crate::stats::LinkIdentity {
-                    iface: io.spec.iface.as_ref().map(|i| i.as_str().to_string()),
-                    link_id: io.spec.link_id.as_ref().map(|i| i.as_str().to_string()),
-                },
-            ))
-        })
+        .filter_map(|conn| conn_io.get(&conn.conn_id).map(|io| io.spec.clone()))
         .collect()
+}
+
+/// Echo the identity and proof from the same installed I/O entry.
+fn link_publication(
+    conn: &srtla_core::connection::SrtlaConnection,
+    conn_io: &ConnIoMap,
+) -> crate::stats::LinkPublication {
+    let Some(io) = conn_io.get(&conn.conn_id) else {
+        return crate::stats::LinkPublication::default();
+    };
+    let identity = crate::stats::LinkIdentity {
+        iface: io.spec.iface.as_ref().map(|i| i.as_str().to_string()),
+        link_id: io.spec.link_id.as_ref().map(|i| i.as_str().to_string()),
+    };
+    let binding = if io.spec.ip == conn.local_ip
+        && io.spec.link_id.is_some()
+        && io.spec.iface.is_some()
+        && io.spec.iface.as_ref() == io.egress.iface()
+    {
+        io.egress.proof().cloned()
+    } else {
+        None
+    };
+    crate::stats::LinkPublication { identity, binding }
 }
 
 pub async fn read_ip_list(path: &str) -> Result<SmallVec<IpAddr, 4>> {

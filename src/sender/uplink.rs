@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Duration;
 use tracing::warn;
 
+use super::pair_receipts::{PairInbox, registration_frame};
 use crate::net::{
     BatchUdpSocket, EgressLifecycle, RecvMmsgBuffer, RouteHealth, UplinkBinder, UplinkSpec,
 };
@@ -70,13 +71,17 @@ impl ConnIo {
     /// (keepalive, REG1/REG2, REG2 probes) routes through here; the DATA path
     /// (`net::send_all_datagrams`, `sendmmsg`-based) deliberately bypasses it.
     pub async fn send_control_padded(&self, pkt: &[u8]) -> std::io::Result<usize> {
-        if pkt.len() >= MIN_CONTROL_PKT_LEN {
+        let result = if pkt.len() >= MIN_CONTROL_PKT_LEN {
             self.socket.send(pkt).await
         } else {
             let mut padded = [0u8; MIN_CONTROL_PKT_LEN];
             padded[..pkt.len()].copy_from_slice(pkt);
             self.socket.send(&padded).await
+        };
+        if let Err(error) = &result {
+            self.egress.observe_send_error(error);
         }
+        result
     }
 }
 
@@ -99,6 +104,12 @@ pub struct ReaderHandle {
     pub handle: JoinHandle<()>,
 }
 
+#[derive(Clone)]
+pub struct UplinkSender {
+    ordinary: UnboundedSender<UplinkPacket>,
+    pub(super) pair: Option<Arc<PairInbox>>,
+}
+
 /// Spawn a reader task for a connection.
 ///
 /// On Unix: Uses `recvmmsg` via `BatchUdpSocket` to batch receive up to 32 packets
@@ -109,7 +120,7 @@ pub fn spawn_reader(
     conn_id: ConnectionId,
     label: String,
     socket: Arc<BatchUdpSocket>,
-    packet_tx: UnboundedSender<UplinkPacket>,
+    packet_tx: UplinkSender,
 ) -> ReaderHandle {
     let generation = socket.generation();
     let handle = tokio::spawn(async move {
@@ -119,14 +130,29 @@ pub fn spawn_reader(
         loop {
             // Wait for and receive packets (batched on Linux, single on other platforms).
             // Source addresses are unused on uplinks, so skip kernel sockaddr copies.
-            match socket.recv_batch_no_addr(&mut recv_buffer).await {
+            let result = if let Some(inbox) = &packet_tx.pair {
+                std::future::poll_fn(|cx| {
+                    inbox.receive((conn_id, generation), &socket, cx, &mut recv_buffer)
+                })
+                .await
+            } else {
+                socket.recv_batch_no_addr(&mut recv_buffer).await
+            };
+            match result {
                 Ok(count) if count > 0 => {
                     for data in recv_buffer.iter_payloads() {
                         if data.is_empty() {
                             continue;
                         }
+                        if packet_tx.pair.is_some()
+                            && srtla_protocol::ControlPacket::packet_type(data)
+                                .is_some_and(registration_frame)
+                        {
+                            continue;
+                        }
                         let packet = SmallVec::from_slice_copy(data);
                         if packet_tx
+                            .ordinary
                             .send(UplinkPacket {
                                 conn_id,
                                 generation,
@@ -145,6 +171,7 @@ pub fn spawn_reader(
                     warn!("{}: uplink recv error: {}", label, err);
                     // Send empty packet to signal error to handler
                     if packet_tx
+                        .ordinary
                         .send(UplinkPacket {
                             conn_id,
                             generation,
@@ -169,7 +196,7 @@ pub fn sync_readers(
     connections: &[SrtlaConnection],
     conn_io: &ConnIoMap,
     readers: &mut HashMap<ConnectionId, ReaderHandle>,
-    packet_tx: &UnboundedSender<UplinkPacket>,
+    packet_tx: &UplinkSender,
 ) {
     for conn in connections {
         // The socket now lives in the I/O map; a connection with no ConnIo
@@ -201,7 +228,7 @@ pub fn restart_reader_for(
     conn: &SrtlaConnection,
     socket: Arc<BatchUdpSocket>,
     readers: &mut HashMap<ConnectionId, ReaderHandle>,
-    packet_tx: &UnboundedSender<UplinkPacket>,
+    packet_tx: &UplinkSender,
 ) {
     if let Some(reader) = readers.remove(&conn.conn_id) {
         reader.handle.abort();
@@ -212,9 +239,13 @@ pub fn restart_reader_for(
     );
 }
 
-pub fn create_uplink_channel() -> (
-    UnboundedSender<UplinkPacket>,
-    UnboundedReceiver<UplinkPacket>,
-) {
-    unbounded_channel::<UplinkPacket>()
+pub fn create_uplink_channel() -> (UplinkSender, UnboundedReceiver<UplinkPacket>) {
+    let (ordinary, rx) = unbounded_channel();
+    (
+        UplinkSender {
+            ordinary,
+            pair: None,
+        },
+        rx,
+    )
 }

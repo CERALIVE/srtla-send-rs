@@ -14,12 +14,12 @@
 
 use anyhow::Result;
 use smallvec::SmallVec;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::connections::{specs_from_effective_links, specs_from_ips};
 use crate::bind_map::{
-    BindMapDisposition, BindMapError, BindMapPaths, BindMapReport, BindMapStatus, MappedPool,
-    PairRead, ResolvePhase, SystemIfaces, ValidateCtx, check_generation, read_pair, resolve,
+    BindMapDisposition, BindMapError, BindMapPaths, BindMapReport, MappedPool, PairRead,
+    ResolvePhase, SystemIfaces, ValidateCtx, check_generation, read_pair, resolve,
 };
 use crate::net::UplinkSpec;
 use crate::sender::read_weighted_ip_list;
@@ -79,12 +79,14 @@ pub async fn read_bind_map(
 ///
 /// It carries no prior mapping: the generation rule is checked when the read
 /// is adopted, against the mapping applied by then (ADR-003 §4.3).
+#[cfg(unix)]
 pub struct ReloadRead {
     order: u64,
     ips_file: String,
     sidecar: String,
 }
 
+#[cfg(unix)]
 impl ReloadRead {
     /// Run the read, answering with its order number.
     pub async fn run(self) -> (u64, Result<PairRead, BindMapError>) {
@@ -99,11 +101,21 @@ pub struct LinkSource {
     ips_file: String,
     sidecar: Option<String>,
     last_valid: Option<MappedPool>,
+    installed: SmallVec<UplinkSpec, 4>,
     report: BindMapReport,
     /// Reload reads can finish out of order, so each is numbered and an older
     /// one is never adopted after a newer one.
+    #[cfg(unix)]
     reads_started: u64,
+    #[cfg(unix)]
     newest_adopted: u64,
+}
+
+#[derive(Default)]
+pub(super) struct ResolvedLinks {
+    pub links: SmallVec<UplinkSpec, 4>,
+    mapping: Option<MappedPool>,
+    report: BindMapReport,
 }
 
 impl LinkSource {
@@ -113,10 +125,13 @@ impl LinkSource {
             ips_file: paths.ips_file.to_string(),
             sidecar: paths.bind_map.map(ToString::to_string),
             last_valid: None,
+            installed: SmallVec::new(),
             // A legacy run never resolves, so the default is what it reports for
             // its whole lifetime: absent, running legacy, nothing excluded.
             report: BindMapReport::default(),
+            #[cfg(unix)]
             reads_started: 0,
+            #[cfg(unix)]
             newest_adopted: 0,
         }
     }
@@ -130,6 +145,11 @@ impl LinkSource {
     #[must_use]
     pub fn report(&self) -> &BindMapReport {
         &self.report
+    }
+
+    #[cfg(unix)]
+    pub(super) fn reload_order(&self) -> Option<u64> {
+        self.is_mapped().then_some(self.newest_adopted)
     }
 
     /// What a degradation leaves running: a live bond keeps its last valid
@@ -151,6 +171,7 @@ impl LinkSource {
 
     /// Start a `SIGHUP` reload read, numbered after every read started before it.
     #[must_use]
+    #[cfg(unix)]
     pub fn begin_reload(&mut self) -> Option<ReloadRead> {
         let sidecar = self.sidecar.clone()?;
         self.reads_started += 1;
@@ -164,44 +185,59 @@ impl LinkSource {
     /// Adopt a finished reload read, or `None` when a newer one was already
     /// adopted: applying it then would put an older uplink set back. A newer
     /// read counts even when it failed (ADR-003 §4.3).
-    pub fn adopt_reload(
+    #[cfg(unix)]
+    pub(super) fn prepare_reload(
         &mut self,
         order: u64,
         read: Result<PairRead, BindMapError>,
-    ) -> Option<SmallVec<UplinkSpec, 4>> {
+    ) -> Option<ResolvedLinks> {
         if order <= self.newest_adopted {
             return None;
         }
         self.newest_adopted = order;
-        Some(self.adopt(read))
+        let mut candidate = self.resolve_read(read);
+        if candidate.mapping.is_none() && !self.installed.is_empty() {
+            // Diagnostics only: even a degraded fallback may not replace an
+            // installed pool or redial rows that never made it into that pool.
+            if self.last_valid.is_none() {
+                candidate.report.disposition = self.report.disposition.clone();
+            }
+            candidate.links.clear();
+        }
+        Some(candidate)
     }
 
     /// The uplink set to start with.
     ///
     /// The `Err` arm is reserved for an unreadable `BIND_IPS_FILE`, matching the
     /// legacy contract: an empty start is not fatal, it waits for a `SIGHUP`.
-    pub async fn startup(&mut self) -> Result<SmallVec<UplinkSpec, 4>> {
+    pub(super) async fn prepare_startup(&self) -> Result<ResolvedLinks> {
         let Some((ips_file, sidecar, prior)) = self.read_args() else {
             let (ips, weights) = read_weighted_ip_list(&self.ips_file).await?;
-            return Ok(specs_from_ips(&ips, &weights));
+            return Ok(ResolvedLinks {
+                links: specs_from_ips(&ips, &weights),
+                mapping: None,
+                report: BindMapReport::default(),
+            });
         };
         let read = read_bind_map(ips_file, sidecar, prior).await;
-        Ok(self.adopt(read))
+        Ok(self.resolve_read(read))
     }
 
-    /// Turn a completed pair read into the uplink set, remembering the mapping
-    /// when it was valid.
-    pub fn adopt(&mut self, read: Result<PairRead, BindMapError>) -> SmallVec<UplinkSpec, 4> {
+    fn resolve_read(&self, read: Result<PairRead, BindMapError>) -> ResolvedLinks {
         let pair = match read {
             Ok(pair) => pair,
             Err(err) => {
-                warn!("bind-map read failed: {err}");
+                debug!("bind-map read failed: {err}");
                 // The outer Err means BIND_IPS_FILE itself was unusable, so no
                 // resolution ran. Report the degradation anyway — leaving the
                 // previous status standing would tell a UI the map is still
                 // active while the sender is running on nothing new.
-                self.report = BindMapReport::degraded(err.reason(), self.retention());
-                return SmallVec::new();
+                return ResolvedLinks {
+                    links: SmallVec::new(),
+                    mapping: None,
+                    report: BindMapReport::degraded(err.reason(), self.retention()),
+                };
             }
         };
         // Judged against the mapping applied now, not the one current when the
@@ -214,35 +250,100 @@ impl LinkSource {
             None => ResolvePhase::Startup,
         };
         let resolution = resolve(map, &pair.ips, phase);
-        self.report = BindMapReport::from(&resolution);
-        log_outcome(resolution.status, resolution.disposition);
-        for group in &resolution.excluded {
-            warn!(
-                "bind-map unusable: source IP {} is claimed by {} uplink(s); running line {} and \
-                 excluding line(s) {:?} — the excluded modem(s) will carry no traffic until a \
-                 coherent bind-map is published",
-                group.ip,
-                group.excluded_indices.len() + 1,
-                group.effective_index,
-                group.excluded_indices
-            );
+        ResolvedLinks {
+            links: specs_from_effective_links(&resolution.links),
+            report: BindMapReport::from(&resolution),
+            mapping: resolution.applied,
         }
-        let specs = specs_from_effective_links(&resolution.links);
-        if let Some(applied) = resolution.applied {
-            self.last_valid = Some(applied);
+    }
+
+    /// Only an installed pool advances the coherent mapping watermark. At
+    /// startup the digest and rows of the *input* remain intact even when the
+    /// installed subset is smaller.
+    pub(super) fn commit(&mut self, candidate: ResolvedLinks, installed: SmallVec<UplinkSpec, 4>) {
+        if installed.is_empty() && candidate.mapping.is_some() {
+            return;
         }
-        specs
+        if let Some(mapping) = candidate.mapping {
+            self.last_valid = Some(mapping);
+        }
+        self.installed = installed;
+        self.report = candidate.report;
+        log_outcome(&self.report);
+        for group in &self.report.disposition.collisions {
+            let ip = group.ip.parse::<std::net::IpAddr>().ok();
+            if self.installed.iter().any(|spec| Some(spec.ip) == ip) {
+                warn!(
+                    "bind-map unusable: source IP {}; installed line {}, excluding line(s) {:?}",
+                    group.ip, group.effective_index, group.excluded_indices
+                );
+            } else {
+                warn!(
+                    "bind-map unusable: source IP {}; no representative installed, excluding \
+                     line(s) {:?}",
+                    group.ip, group.excluded_indices
+                );
+            }
+        }
+    }
+
+    /// An unusable read can change diagnostics, but never the installed pool.
+    pub(super) fn publish_diagnostics(&mut self, candidate: ResolvedLinks) {
+        if candidate.mapping.is_none() {
+            self.report = candidate.report;
+            log_outcome(&self.report);
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn startup(&mut self) -> Result<SmallVec<UplinkSpec, 4>> {
+        let candidate = self.prepare_startup().await?;
+        let links = candidate.links.clone();
+        self.commit(candidate, links.clone());
+        Ok(links)
+    }
+
+    #[cfg(test)]
+    pub fn adopt(&mut self, read: Result<PairRead, BindMapError>) -> SmallVec<UplinkSpec, 4> {
+        let candidate = self.resolve_read(read);
+        if candidate.mapping.is_none() && !self.installed.is_empty() {
+            let retained = self.installed.clone();
+            self.publish_diagnostics(candidate);
+            return retained;
+        }
+        let links = candidate.links.clone();
+        self.commit(candidate, links.clone());
+        links
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn adopt_reload(
+        &mut self,
+        order: u64,
+        read: Result<PairRead, BindMapError>,
+    ) -> Option<SmallVec<UplinkSpec, 4>> {
+        let unreadable = read.is_err();
+        let candidate = self.prepare_reload(order, read)?;
+        if candidate.links.is_empty() {
+            self.publish_diagnostics(candidate);
+            return Some(if unreadable {
+                SmallVec::new()
+            } else {
+                self.installed.clone()
+            });
+        }
+        let links = candidate.links.clone();
+        self.commit(candidate, links.clone());
+        Some(links)
     }
 }
 
-fn log_outcome(status: BindMapStatus, disposition: BindMapDisposition) {
-    let disposition = disposition.as_str();
-    match status {
-        BindMapStatus::Active => info!("bind-map active ({disposition})"),
-        BindMapStatus::Absent => info!("bind-map absent ({disposition})"),
-        BindMapStatus::Degraded(reason) => {
-            warn!("bind-map degraded: {reason} ({disposition})");
-        }
+fn log_outcome(report: &BindMapReport) {
+    let disposition = report.disposition.state;
+    if let Some(reason) = report.bind_map_status.reason {
+        warn!("bind-map degraded: {reason} ({disposition})");
+    } else {
+        info!("bind-map {} ({disposition})", report.bind_map_status.state);
     }
 }
 
@@ -257,6 +358,126 @@ mod tests {
     use super::read_bind_map;
 
     const BOUND: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn retained_degraded_startup_logs_the_installed_disposition_not_the_proposal() {
+        use super::{LinkSource, SenderPaths};
+        use crate::bind_map::{BindMapError, IpsFile, PairRead};
+
+        let mut source = LinkSource::new(&SenderPaths {
+            ips_file: "ips",
+            bind_map: Some("map"),
+        });
+        let read = |text: &str| {
+            Ok(PairRead {
+                ips: IpsFile::from_bytes(text.as_bytes()).unwrap(),
+                map: Err(BindMapError::Unreadable {
+                    path: "map".into(),
+                    detail: "fixture".into(),
+                }),
+            })
+        };
+        let initial = source.resolve_read(read("127.0.0.1\n"));
+        let installed = initial.links.clone();
+        source.commit(initial, installed);
+        let (logs, _capture) = super::super::test_log::capture();
+        let discarded = source
+            .prepare_reload(2, read("127.0.0.2\n127.0.0.2\n"))
+            .unwrap();
+        assert!(discarded.links.is_empty());
+        source.publish_diagnostics(discarded);
+        assert_eq!(
+            source.installed[0].ip,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
+        let trace = logs.text();
+        assert!(!trace.contains("running line"), "{trace}");
+        assert!(!trace.contains("127.0.0.2"), "{trace}");
+        assert!(
+            trace.contains("bind-map degraded: unreadable (legacy_unique_only)"),
+            "{trace}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_newer_outcome_fences_old_reads_without_adopting_its_map() {
+        use super::{LinkSource, SenderPaths};
+        use crate::bind_map::{
+            BindMapError, BindMapRow, IfaceName, IpsFile, LinkId, MappedPool, PairRead,
+        };
+
+        let row = |id: &str, ip: &str| BindMapRow {
+            link_id: LinkId::parse(id).unwrap(),
+            ip: ip.parse().unwrap(),
+            iface: IfaceName::parse("lo").unwrap(),
+            id_path: None,
+            weight: 1,
+        };
+        let read = |generation, rows: Vec<BindMapRow>| {
+            let ip_text = rows
+                .iter()
+                .map(|r| format!("{}\n", r.ip))
+                .collect::<String>();
+            let ips = IpsFile::from_bytes(ip_text.as_bytes()).unwrap();
+            let ips_file_sha256 = ips.sha256().to_owned();
+            Ok(PairRead {
+                ips,
+                map: Ok(MappedPool {
+                    generation,
+                    ips_file_sha256,
+                    rows,
+                }),
+            })
+        };
+        let a = row("installed", "127.0.0.1");
+        let b = row("startup-bind-failed", "127.0.0.2");
+        let mut source = LinkSource::new(&SenderPaths {
+            ips_file: "ips",
+            bind_map: Some("sidecar"),
+        });
+        let start = source.resolve_read(read(1, vec![a.clone(), b.clone()]));
+        let installed = start.links.iter().take(1).cloned().collect();
+        source.commit(start, installed);
+        let committed_report = source.report().clone();
+        let rejected = source
+            .prepare_reload(2, read(2, vec![row("rejected", "127.0.0.3")]))
+            .unwrap();
+        assert!(!rejected.links.is_empty());
+        drop(rejected); // Required binds did not all succeed.
+        assert!(source.prepare_reload(1, read(1, vec![a.clone()])).is_none());
+        assert_eq!(source.last_valid.as_ref().unwrap().generation, 1);
+        assert_eq!(source.report(), &committed_report);
+
+        let mut changed = b.clone();
+        changed.link_id = LinkId::parse("changed-unbound-row").unwrap();
+        let stale = source.prepare_reload(3, read(1, vec![a, changed])).unwrap();
+        assert!(stale.links.is_empty());
+        source.publish_diagnostics(stale);
+        assert_eq!(source.report().bind_map_status.reason, Some("malformed"));
+        assert_eq!(source.installed.len(), 1);
+        assert_eq!(source.last_valid.as_ref().unwrap().rows[1], b);
+        let empty = source.prepare_reload(4, read(4, vec![])).unwrap();
+        assert!(empty.links.is_empty());
+        let degraded = source.report().clone();
+        source.publish_diagnostics(empty);
+        assert_eq!(source.report(), &degraded);
+        let unreadable = source
+            .prepare_reload(
+                5,
+                Err(BindMapError::Unreadable {
+                    path: "ips".into(),
+                    detail: "test read failure".into(),
+                }),
+            )
+            .unwrap();
+        assert!(unreadable.links.is_empty());
+        source.publish_diagnostics(unreadable);
+        assert_eq!(source.report().disposition.state, "retained_last_valid");
+        assert_eq!(
+            source.installed[0].link_id.as_ref().unwrap().as_str(),
+            "installed"
+        );
+    }
 
     /// The IP file is a FIFO. The read opens it and then waits for data that only
     /// comes when the writer closes its end, and the sender's one runtime thread

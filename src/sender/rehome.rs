@@ -52,14 +52,13 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 use srtla_core::connection::SrtlaConnection;
 use srtla_core::registration::SrtlaRegistrationManager;
-use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
 use super::connections::{
     pinned_remotes, rebuild_uplink_socket, receiver_moved, recover_connection,
 };
 use super::sequence::SequenceTracker;
-use super::uplink::{ConnIoMap, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for};
+use super::uplink::{ConnIoMap, ConnectionId, ReaderHandle, UplinkSender, restart_reader_for};
 use crate::net::{DnsResolver, ReceiverResolver, ResolvedAddrs, select_remote_for_source};
 
 /// At most one re-home *attempt* per minute, process-wide. The limit covers the
@@ -123,7 +122,7 @@ impl RehomeGate {
         reg: &mut SrtlaRegistrationManager,
         seq_tracker: &mut SequenceTracker,
         reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
-        packet_tx: &UnboundedSender<UplinkPacket>,
+        packet_tx: &UplinkSender,
         receiver_host: &str,
         dead_for_ms: u64,
         now: u64,
@@ -233,7 +232,7 @@ async fn rehome_bond(
     reg: &mut SrtlaRegistrationManager,
     seq_tracker: &mut SequenceTracker,
     reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
-    packet_tx: &UnboundedSender<UplinkPacket>,
+    packet_tx: &UplinkSender,
     new_remotes: &[SocketAddr],
     now: u64,
 ) {

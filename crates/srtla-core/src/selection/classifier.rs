@@ -221,6 +221,11 @@ impl WeakLinkFilter {
         Self::default()
     }
 
+    /// Forget hysteresis for a path whose installed socket was retired.
+    pub fn forget_path(&mut self, conn_id: u64) {
+        self.state.remove(&conn_id);
+    }
+
     /// Classify every link for this tick.
     ///
     /// `negotiated_latency_ms` is the receive buffer the SRT peer declared in

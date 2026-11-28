@@ -1,33 +1,24 @@
 //! Read-only per-interface default-route observation.
 //!
-//! A device-bound socket does not fail when its interface loses its default
-//! route. `SO_BINDTODEVICE` forces the packet out of that interface, and with no
-//! matching route IPv4 falls back to treating the destination as **on-link**: it
-//! ARPs for the receiver's public address, gets no answer, and drops the packet.
-//! `sendto` still returns success, so the link looks healthy right up until the
-//! bond notices it has stopped delivering. That silent blackhole is why the
-//! route invariant is an explicit, separately-reported health signal instead of
-//! something inferred from send success or from ACK liveness.
+//! The IPv4 device-bound path can silently blackhole traffic while send calls
+//! still succeed. Route observation is kept separate from ACK liveness.
 //!
-//! This module only ever **reads** `/proc/net/route`. It installs no rule, no
-//! route, and no policy-routing table — an observation that mutated the routing
-//! table would be a different (and much more dangerous) feature.
+//! This module only reads the source family's proc route table. The IPv6 dump
+//! can include multiple tables without identifying them; a matching entry is
+//! not proof of policy selection, reachability, or packet delivery.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
 
-/// Whether the interface backing a link still has a default route.
-///
-/// Deliberately distinct from ACK liveness (`SrtlaConnection::is_timed_out`):
-/// a link can be ACK-live and route-blackholed, or route-healthy and dead.
+/// Whether a default entry was observed for the link's source and interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RouteHealth {
     /// Not observed: no interface is bound, or the host exposes no route table.
     #[default]
     Unknown,
-    /// The interface has a default route; egress can leave the link.
+    /// A matching default entry was observed.
     DefaultRoutePresent,
-    /// The interface has no default route — traffic pinned to it will be
-    /// silently blackholed rather than rejected.
+    /// The table was readable but no matching default entry was observed.
     NoDefaultRoute,
 }
 
@@ -46,12 +37,10 @@ impl RouteHealth {
 /// What an operator must be told when the route invariant moves.
 ///
 /// The invariant is re-read every housekeeping tick but only *printed* in the
-/// periodic status log, so without a transition report a blackhole that is
-/// detected in one second stays unsaid for up to one status interval — long
-/// enough for the operator to blame the bond instead of the route.
+/// periodic status log; transitions report a change without waiting for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteTransition {
-    /// The interface just lost its default route.
+    /// A matching default is no longer observed (historically an IPv4 blackhole warning).
     Blackholed,
     /// The interface just regained it.
     Restored,
@@ -80,6 +69,7 @@ pub const fn classify_route_transition(before: RouteHealth, after: RouteHealth) 
 
 /// Path of the kernel's IPv4 route table.
 const PROC_NET_ROUTE: &str = "/proc/net/route";
+const PROC_NET_IPV6_ROUTE: &str = "/proc/net/ipv6_route";
 
 /// Interface names that currently hold an IPv4 default route.
 ///
@@ -110,16 +100,92 @@ pub fn parse_default_route_ifaces(table: &str) -> HashSet<String> {
 /// evidence of a missing route.
 #[must_use]
 pub fn observe_default_route(iface: &str) -> RouteHealth {
-    match std::fs::read_to_string(PROC_NET_ROUTE) {
-        Ok(table) => {
-            if parse_default_route_ifaces(&table).contains(iface) {
-                RouteHealth::DefaultRoutePresent
-            } else {
-                RouteHealth::NoDefaultRoute
-            }
-        }
-        Err(_) => RouteHealth::Unknown,
+    observe_default_route_for_source(iface, Ipv4Addr::UNSPECIFIED.into())
+}
+
+/// Observe a matching default entry for `iface` in the effective source family.
+/// A mapped IPv4 source uses the IPv4 table. An unreadable table is `Unknown`.
+#[must_use]
+pub fn observe_default_route_for_source(iface: &str, source: IpAddr) -> RouteHealth {
+    observe_default_route_for_source_with(iface, source, |path| std::fs::read_to_string(path))
+}
+
+fn observe_default_route_for_source_with(
+    iface: &str,
+    source: IpAddr,
+    read: impl FnOnce(&str) -> std::io::Result<String>,
+) -> RouteHealth {
+    let source = source.to_canonical();
+    let path = match source {
+        IpAddr::V4(_) => PROC_NET_ROUTE,
+        IpAddr::V6(_) => PROC_NET_IPV6_ROUTE,
+    };
+    let Ok(table) = read(path) else {
+        return RouteHealth::Unknown;
+    };
+    let present = match source {
+        IpAddr::V4(_) => parse_default_route_ifaces(&table).contains(iface),
+        IpAddr::V6(source) => table
+            .lines()
+            .any(|line| ipv6_default_matches(line, iface, source.to_bits())),
+    };
+    if present {
+        RouteHealth::DefaultRoutePresent
+    } else {
+        RouteHealth::NoDefaultRoute
     }
+}
+
+fn ipv6_default_matches(line: &str, iface: &str, source: u128) -> bool {
+    // Linux net/ipv6/ip6_fib.c: ipv6_route_native_seq_show.
+    const ZERO: &str = "00000000000000000000000000000000";
+    // Linux UAPI linux/route.h.
+    const RTF_UP: u32 = 0x0001;
+    const RTF_REJECT: u32 = 0x0200;
+
+    let mut fields = line.split_ascii_whitespace();
+    let [
+        Some(ZERO),
+        Some("00"),
+        Some(prefix),
+        Some(length),
+        Some(gateway),
+        Some(metric),
+        Some(refcnt),
+        Some(uses),
+        Some(flags),
+        Some(device),
+    ] = std::array::from_fn(|_| fields.next())
+    else {
+        return false;
+    };
+    let is_hex = |field: &str, width| {
+        field.len() == width && field.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    if device != iface
+        || fields.next().is_some()
+        || !is_hex(prefix, 32)
+        || !is_hex(length, 2)
+        || !is_hex(gateway, 32)
+        || ![metric, refcnt, uses, flags]
+            .into_iter()
+            .all(|field| is_hex(field, 8))
+    {
+        return false;
+    }
+    let (Ok(flags), Ok(prefix), Ok(length)) = (
+        u32::from_str_radix(flags, 16),
+        u128::from_str_radix(prefix, 16),
+        u32::from_str_radix(length, 16),
+    ) else {
+        return false;
+    };
+    flags & (RTF_UP | RTF_REJECT) == RTF_UP
+        && match length {
+            0 => prefix == 0,
+            1..=128 => source & (u128::MAX << (128 - length)) == prefix,
+            _ => false,
+        }
 }
 
 #[cfg(test)]
@@ -133,6 +199,145 @@ eth0	00000000	0102A8C0	0003	0	0	100	00000000	0	0	0
 eth0	0002A8C0	00000000	0001	0	0	100	00FFFFFF	0	0	0
 wwan0	0008A8C0	00000000	0001	0	0	700	00FFFFFF	0	0	0
 ";
+
+    const IPV6_DEFAULT: &str =
+        "00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+         fe800000000000000000000000000001 00000064 00000001 00000000 00000003    wwan0";
+
+    #[test]
+    fn default_observation_uses_the_effective_source_family() {
+        use RouteHealth::{DefaultRoutePresent as Present, NoDefaultRoute as Missing};
+
+        for (source, eth0, wwan0) in [
+            ("192.0.2.1", Present, Missing),
+            ("::ffff:192.0.2.1", Present, Missing),
+            ("2001:db8::1", Missing, Present),
+        ] {
+            for (iface, expected) in [("eth0", eth0), ("wwan0", wwan0)] {
+                let state =
+                    observe_default_route_for_source_with(iface, source.parse().unwrap(), |path| {
+                        Ok(match path {
+                            "/proc/net/route" => TABLE,
+                            "/proc/net/ipv6_route" => IPV6_DEFAULT,
+                            _ => panic!("unexpected route table: {path}"),
+                        }
+                        .to_owned())
+                    });
+                assert_eq!(state, expected, "{source} on {iface}");
+            }
+        }
+    }
+
+    #[test]
+    fn ipv6_default_observation_excludes_unusable_rows() {
+        use RouteHealth::{DefaultRoutePresent as Present, NoDefaultRoute as Missing};
+
+        let source = "2001:db8:1:2:8000::42".parse().unwrap();
+        let row = |src, len, gateway, flags| {
+            format!(
+                "00000000000000000000000000000000 00 {src} {len} {gateway} 00000064 00000001 \
+                 00000000 {flags} wwan0"
+            )
+        };
+        let zero = "00000000000000000000000000000000";
+        let matching = row("20010db8000100028000000000000000", "41", zero, "00200001");
+        for (case, table, expected) in [
+            ("matching /65, on-link", matching, Present),
+            (
+                "kernel reject sentinel",
+                row(zero, "00", zero, "00200200"),
+                Missing,
+            ),
+            (
+                "reject even with UP",
+                row(zero, "00", zero, "00200201"),
+                Missing,
+            ),
+            ("not UP", row(zero, "00", zero, "00000002"), Missing),
+            (
+                "other source /65",
+                row("20010db8000100020000000000000000", "41", zero, "00000001"),
+                Missing,
+            ),
+            (
+                "matching /128",
+                row("20010db8000100028000000000000042", "80", zero, "00000001"),
+                Present,
+            ),
+            (
+                "invalid source length",
+                row(zero, "81", zero, "00000001"),
+                Missing,
+            ),
+            (
+                "malformed source",
+                row("not-an-address", "00", zero, "00000001"),
+                Missing,
+            ),
+            (
+                "malformed gateway",
+                row(zero, "00", "not-a-gateway", "00000003"),
+                Missing,
+            ),
+            (
+                "malformed flags",
+                row(zero, "00", zero, "0000000z"),
+                Missing,
+            ),
+            (
+                "invalid metric",
+                IPV6_DEFAULT.replace("00000064", "0000006z"),
+                Missing,
+            ),
+            (
+                "wrong interface",
+                IPV6_DEFAULT.replace("wwan0", "eth0"),
+                Missing,
+            ),
+            (
+                "host-only destination",
+                IPV6_DEFAULT.replacen(" 00 ", " 80 ", 1),
+                Missing,
+            ),
+            (
+                "nonzero default destination",
+                IPV6_DEFAULT.replacen(zero, "00000000000000000000000000000001", 1),
+                Missing,
+            ),
+            (
+                "truncated row",
+                IPV6_DEFAULT.trim_end_matches("wwan0").to_owned(),
+                Missing,
+            ),
+            ("extra field", format!("{IPV6_DEFAULT} extra"), Missing),
+        ] {
+            let state = observe_default_route_for_source_with("wwan0", source, |_| Ok(table));
+            assert_eq!(state, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_selected_table_is_unknown_even_if_the_other_family_has_a_default() {
+        for (source, iface, missing, other_table) in [
+            ("2001:db8::1", "eth0", "/proc/net/ipv6_route", TABLE),
+            ("::ffff:192.0.2.1", "wwan0", "/proc/net/route", IPV6_DEFAULT),
+        ] {
+            for kind in [
+                std::io::ErrorKind::NotFound,
+                std::io::ErrorKind::PermissionDenied,
+            ] {
+                let state =
+                    observe_default_route_for_source_with(iface, source.parse().unwrap(), |path| {
+                        if path == missing {
+                            Err(kind.into())
+                        } else {
+                            Ok(other_table.to_owned())
+                        }
+                    });
+                assert_eq!(state, RouteHealth::Unknown, "{source}: {kind:?}");
+            }
+        }
+    }
 
     #[test]
     fn an_interface_with_a_default_route_is_reported_as_healthy() {

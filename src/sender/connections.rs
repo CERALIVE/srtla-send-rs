@@ -10,13 +10,21 @@ use srtla_core::registration::SrtlaRegistrationManager;
 use srtla_core::utils::now_ms;
 use tracing::{debug, info, warn};
 
+use super::receiver::ReceiverEndpoint;
 use super::sequence::SequenceTracker;
 use super::uplink::{ConnIo, ConnIoMap};
 use crate::bind_map::EffectiveLink;
+#[cfg(not(all(test, target_os = "linux")))]
+use crate::net::SystemIfaceResolver;
 use crate::net::{
-    BatchUdpSocket, EgressLifecycle, ReceiverResolver, RouteHealth, SocketKey, SystemIfaceResolver,
-    UplinkBinder, UplinkSpec, create_uplink_socket, resolve_remote_all, select_remote_for_source,
+    BatchUdpSocket, EgressLifecycle, ReceiverResolver, RouteHealth, SocketKey, UplinkBinder,
+    UplinkSpec, create_uplink_socket, resolve_remote_all, select_remote_for_source,
 };
+
+#[cfg(all(test, target_os = "linux"))]
+mod reload_binding_tests;
+#[cfg(all(test, target_os = "linux"))]
+use reload_binding_tests::SystemIfaceResolver;
 
 pub struct PendingConnectionChanges {
     pub new_links: Option<SmallVec<UplinkSpec, 4>>,
@@ -73,9 +81,97 @@ pub async fn apply_connection_changes(
     resolver: &dyn ReceiverResolver,
     reg: &mut SrtlaRegistrationManager,
 ) {
+    apply_receiver_changes(
+        connections,
+        conn_io,
+        new_links,
+        ReceiverEndpoint::Legacy {
+            host: receiver_host,
+            port: receiver_port,
+        },
+        last_selected_idx,
+        seq_tracker,
+        binder,
+        resolver,
+        reg,
+        new_links.iter().any(|spec| spec.iface.is_some()),
+        || true,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_receiver_changes(
+    connections: &mut SmallVec<SrtlaConnection, 4>,
+    conn_io: &mut ConnIoMap,
+    new_links: &[UplinkSpec],
+    receiver: ReceiverEndpoint<'_>,
+    last_selected_idx: &mut Option<usize>,
+    seq_tracker: &mut SequenceTracker,
+    binder: &Arc<dyn UplinkBinder>,
+    resolver: &dyn ReceiverResolver,
+    reg: &mut SrtlaRegistrationManager,
+    mapped: bool,
+    before_commit: impl FnOnce() -> bool,
+) -> Option<SmallVec<u64, 4>> {
+    apply_reload(
+        connections,
+        conn_io,
+        new_links,
+        receiver,
+        last_selected_idx,
+        seq_tracker,
+        binder,
+        resolver,
+        reg,
+        mapped,
+        before_commit,
+        |_, _, _, _| Ok(false),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|commit| commit.retired)
+}
+
+pub(super) struct InstalledSocket {
+    pub id: u64,
+    pub new_path: bool,
+}
+
+pub(super) struct CommittedReload {
+    pub retired: SmallVec<u64, 4>,
+    pub installed: SmallVec<InstalledSocket, 4>,
+    pub handoff: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_reload(
+    connections: &mut SmallVec<SrtlaConnection, 4>,
+    conn_io: &mut ConnIoMap,
+    new_links: &[UplinkSpec],
+    receiver: ReceiverEndpoint<'_>,
+    last_selected_idx: &mut Option<usize>,
+    seq_tracker: &mut SequenceTracker,
+    binder: &Arc<dyn UplinkBinder>,
+    resolver: &dyn ReceiverResolver,
+    reg: &mut SrtlaRegistrationManager,
+    mapped: bool,
+    before_commit: impl FnOnce() -> bool,
+    admit: impl FnOnce(
+        &mut [SrtlaConnection],
+        &ConnIoMap,
+        &mut SrtlaRegistrationManager,
+        bool,
+    ) -> Result<bool>,
+) -> Result<Option<CommittedReload>> {
+    let transactional = mapped || matches!(receiver, ReceiverEndpoint::Pair(_));
     // Taken before stale links are removed, so a reload that replaces every
     // uplink still dials the receiver instance the bond is registered with.
-    let pinned = pinned_remotes(connections, conn_io);
+    let pinned = match receiver {
+        ReceiverEndpoint::Legacy { .. } => pinned_remotes(connections, conn_io),
+        ReceiverEndpoint::Pair(_) => SmallVec::new(),
+    };
 
     // Dedup on the SOCKET KEY, not on the IP: that is what tells two twin
     // modems sharing 192.168.8.100 apart. Without a bind-map the key has no
@@ -83,38 +179,128 @@ pub async fn apply_connection_changes(
     let mut seen = HashSet::<SocketKey>::new();
     let desired: SmallVec<UplinkSpec, 4> = new_links
         .iter()
+        .filter(|spec| match receiver {
+            ReceiverEndpoint::Legacy { .. } => true,
+            ReceiverEndpoint::Pair(pair) => pair.accepts_source(spec.ip),
+        })
         .filter(|spec| seen.insert(spec.socket_key()))
         .cloned()
         .collect();
+    if transactional && desired.is_empty() {
+        return Ok(None);
+    }
+    let installed_keys: SmallVec<SocketKey, 4> = conn_io
+        .values()
+        .filter(|_| matches!(receiver, ReceiverEndpoint::Pair(_)))
+        .map(|io| io.spec.socket_key())
+        .collect();
 
     let previous_order: SmallVec<u64, 4> = connections.iter().map(|c| c.conn_id).collect();
-    let mut survivors = Survivors::take(connections, conn_io);
-
+    let binding_matches = |io: &ConnIo| match receiver {
+        ReceiverEndpoint::Pair(_) => io.egress.pair_binding_is_current(&SystemIfaceResolver),
+        ReceiverEndpoint::Legacy { .. } => io.egress.binding_is_current(&SystemIfaceResolver),
+    };
     // Two passes: claim every survivor first, so a link whose socket key moved
     // cannot be outbid by a later row that happens to want its old key.
-    let claimed: SmallVec<Option<SrtlaConnection>, 4> =
-        desired.iter().map(|spec| survivors.claim(spec)).collect();
+    let mut claimed_ids = HashSet::new();
+    let claimed: SmallVec<Option<u64>, 4> = desired
+        .iter()
+        .map(|spec| {
+            let key = spec.socket_key();
+            let matched = |conn: &&SrtlaConnection, mapped_fallback: bool| {
+                if claimed_ids.contains(&conn.conn_id) {
+                    return false;
+                }
+                let Some(io) = conn_io.get(&conn.conn_id) else {
+                    return !transactional
+                        && spec.link_id.is_none()
+                        && UplinkSpec::unmapped(conn.local_ip).socket_key() == key;
+                };
+                io.spec.socket_key() == key
+                    && (io.spec.link_id == spec.link_id
+                        || (mapped_fallback && spec.link_id.is_none()))
+                    && (!transactional || binding_matches(io))
+            };
+            let id = connections
+                .iter()
+                .find(|c| matched(c, false))
+                .or_else(|| connections.iter().find(|c| matched(c, true)))
+                .map(|c| c.conn_id)?;
+            claimed_ids.insert(id);
+            Some(id)
+        })
+        .collect();
     let attempted_new = claimed.iter().filter(|c| c.is_none()).count();
 
+    let mut staged_io = ConnIoMap::new();
     let mut fresh = create_missing(
         &desired,
         &claimed,
         &pinned,
         resolver,
-        receiver_host,
-        receiver_port,
+        receiver,
         binder,
-        conn_io,
+        &mut staged_io,
     )
     .await;
     let added = fresh.len();
+    if transactional && added != attempted_new {
+        warn!(
+            "reload rejected: only {added} of {attempted_new} required sockets bound; keeping \
+             current connections"
+        );
+        return Ok(None);
+    }
+    if !before_commit() {
+        return Ok(None);
+    }
+    if transactional {
+        // Staging may have outlived either binding. Observe both sides after
+        // the order fence, without polling/mutating the existing lifecycle.
+        for (spec, survivor) in desired.iter().zip(&claimed) {
+            let planned = match survivor {
+                Some(id) => conn_io.get(id),
+                None => fresh
+                    .get(&spec.socket_key())
+                    .and_then(|conn| staged_io.get(&conn.conn_id)),
+            };
+            if !planned.is_some_and(binding_matches) {
+                warn!(
+                    "reload rejected: missing or stale binding for {}; keeping current connections",
+                    spec.origin()
+                );
+                return Ok(None);
+            }
+        }
+    }
+    let has_new_path = fresh.keys().any(|key| !installed_keys.contains(key));
+    let handoff = admit(connections, conn_io, reg, has_new_path)?;
 
     // Drop the leaving links' sequence entries and I/O halves so a stale NAK
     // cannot be misattributed to whichever uplink later reuses that index.
-    let removed = survivors.retire(seq_tracker, conn_io, reg);
+    let retired: SmallVec<u64, 4> = previous_order
+        .iter()
+        .copied()
+        .filter(|id| !claimed_ids.contains(id))
+        .collect();
+    let moved: HashMap<_, _> = retired
+        .iter()
+        .filter_map(|id| Some((conn_io.get(id)?.spec.link_id.clone()?, *id)))
+        .collect();
+    reg.forget_connections(&retired, now_ms());
+    for id in &retired {
+        seq_tracker.remove_connection(*id);
+        conn_io.remove(id);
+    }
+    let removed = retired.len();
+    let mut previous: HashMap<_, _> = std::mem::take(connections)
+        .into_iter()
+        .map(|conn| (conn.conn_id, conn))
+        .collect();
 
+    let mut installed = SmallVec::new();
     for (spec, existing) in desired.iter().zip(claimed) {
-        match existing {
+        match existing.and_then(|id| previous.remove(&id)) {
             Some(mut conn) => {
                 if conn.link_weight != spec.weight {
                     info!(
@@ -129,8 +315,24 @@ pub async fn apply_connection_changes(
                 connections.push(conn);
             }
             None => {
-                if let Some(conn) = fresh.remove(&spec.socket_key()) {
+                if let Some(mut conn) = fresh.remove(&spec.socket_key())
+                    && let Some(io) = staged_io.remove(&conn.conn_id)
+                {
+                    if let Some(old) = spec.link_id.as_ref().and_then(|id| moved.get(id))
+                        && let Some(previous) = previous.remove(old)
+                    {
+                        conn.inherit_link_identity(&previous, now_ms());
+                    }
+                    let index = connections.len();
+                    if matches!(receiver, ReceiverEndpoint::Pair(_)) {
+                        installed.push(InstalledSocket {
+                            id: conn.conn_id,
+                            new_path: !installed_keys.contains(&spec.socket_key()),
+                        });
+                    }
+                    conn_io.insert(conn.conn_id, io);
                     connections.push(conn);
+                    log_installed_uplink(&connections[index]);
                 }
             }
         }
@@ -147,91 +349,14 @@ pub async fn apply_connection_changes(
 
     // A reorder invalidates the cached selection index, not just a removal.
     let new_order: SmallVec<u64, 4> = connections.iter().map(|c| c.conn_id).collect();
-    if previous_order != new_order {
+    if previous_order != new_order || !retired.is_empty() {
         *last_selected_idx = None;
     }
-}
-
-/// The pre-reload pool, indexed both ways so a link can be matched by identity
-/// first and by socket key second.
-struct Survivors {
-    by_link_id: HashMap<String, (SocketKey, SrtlaConnection)>,
-    by_key: HashMap<SocketKey, SrtlaConnection>,
-}
-
-impl Survivors {
-    fn take(connections: &mut SmallVec<SrtlaConnection, 4>, conn_io: &ConnIoMap) -> Self {
-        let mut by_link_id = HashMap::new();
-        let mut by_key = HashMap::new();
-        for conn in std::mem::take(connections) {
-            let spec = conn_io
-                .get(&conn.conn_id)
-                .map_or_else(|| UplinkSpec::unmapped(conn.local_ip), |io| io.spec.clone());
-            let key = spec.socket_key();
-            match spec.link_id {
-                Some(id) => {
-                    by_link_id.insert(id.as_str().to_string(), (key, conn));
-                }
-                None => {
-                    by_key.insert(key, conn);
-                }
-            }
-        }
-        Self { by_link_id, by_key }
-    }
-
-    /// Claim the live connection that `spec` describes, if its socket is still
-    /// the right one.
-    ///
-    /// A mapped link whose socket key moved is deliberately **not** returned:
-    /// its window, packet log, in-flight count, and registration are all scoped
-    /// to the interface it was bound to, so carrying them onto a new interface
-    /// would credit the new link with the old one's history.
-    fn claim(&mut self, spec: &UplinkSpec) -> Option<SrtlaConnection> {
-        let key = spec.socket_key();
-        let Some(id) = spec.link_id.as_ref() else {
-            // Legacy identity: the socket key IS the link. A previously-mapped
-            // survivor still matches on it, so falling back to legacy does not
-            // needlessly tear down a bond that is otherwise unchanged.
-            return self.by_key.remove(&key).or_else(|| {
-                let matched = self
-                    .by_link_id
-                    .iter()
-                    .find(|(_, (existing_key, _))| *existing_key == key)
-                    .map(|(id, _)| id.clone())?;
-                self.by_link_id.remove(&matched).map(|(_, conn)| conn)
-            });
-        };
-        let (existing_key, _) = self.by_link_id.get(id.as_str())?;
-        (*existing_key == key)
-            .then(|| self.by_link_id.remove(id.as_str()))
-            .flatten()
-            .map(|(_, conn)| conn)
-    }
-
-    /// Retire everything left unclaimed, returning how many links left the pool.
-    fn retire(
-        self,
-        seq_tracker: &mut SequenceTracker,
-        conn_io: &mut ConnIoMap,
-        reg: &mut SrtlaRegistrationManager,
-    ) -> usize {
-        let leaving: SmallVec<u64, 4> = self
-            .by_link_id
-            .values()
-            .map(|(_, conn)| conn)
-            .chain(self.by_key.values())
-            .map(|c| c.conn_id)
-            .collect();
-        // Keyed by the stable conn_id, so this stays correct whatever order
-        // the pool is rebuilt in.
-        reg.forget_connections(&leaving, now_ms());
-        for conn_id in &leaving {
-            seq_tracker.remove_connection(*conn_id);
-            conn_io.remove(conn_id);
-        }
-        leaving.len()
-    }
+    Ok(Some(CommittedReload {
+        retired,
+        installed,
+        handoff,
+    }))
 }
 
 /// Dial every desired link that no survivor covers, at the receiver addresses
@@ -239,11 +364,10 @@ impl Survivors {
 #[allow(clippy::too_many_arguments)]
 async fn create_missing(
     desired: &[UplinkSpec],
-    claimed: &[Option<SrtlaConnection>],
+    claimed: &[Option<u64>],
     pinned: &[SocketAddr],
     resolver: &dyn ReceiverResolver,
-    receiver_host: &str,
-    receiver_port: u16,
+    receiver: ReceiverEndpoint<'_>,
     binder: &Arc<dyn UplinkBinder>,
     conn_io: &mut ConnIoMap,
 ) -> HashMap<SocketKey, SrtlaConnection> {
@@ -256,17 +380,14 @@ async fn create_missing(
     if missing.is_empty() {
         return HashMap::new();
     }
-    let added: SmallVec<IpAddr, 4> = missing.iter().map(|spec| spec.ip).collect();
-    let answers = reload_answers(pinned, &added, resolver, receiver_host, receiver_port).await;
-    let created = create_connections_from_links(
-        &missing,
-        &answers,
-        receiver_host,
-        receiver_port,
-        binder,
-        conn_io,
-    )
-    .await;
+    let answers = match receiver {
+        ReceiverEndpoint::Legacy { host, port } => {
+            let added: SmallVec<IpAddr, 4> = missing.iter().map(|spec| spec.ip).collect();
+            reload_answers(pinned, &added, resolver, host, port).await
+        }
+        ReceiverEndpoint::Pair(_) => SmallVec::new(),
+    };
+    let created = dial_links(&missing, &answers, receiver, binder, conn_io).await;
     created
         .into_iter()
         .map(|conn| {
@@ -343,16 +464,61 @@ pub async fn create_connections_from_links(
     binder: &Arc<dyn UplinkBinder>,
     conn_io: &mut ConnIoMap,
 ) -> SmallVec<SrtlaConnection, 4> {
+    let connections = dial_links(
+        links,
+        answers,
+        ReceiverEndpoint::Legacy {
+            host: receiver_host,
+            port: receiver_port,
+        },
+        binder,
+        conn_io,
+    )
+    .await;
+    connections.iter().for_each(log_installed_uplink);
+    connections
+}
+
+pub(super) fn log_installed_uplink(conn: &SrtlaConnection) {
+    info!("added uplink {} (weight {})", conn.label, conn.link_weight);
+}
+
+/// Dial into the supplied I/O map; only its owner can announce installation.
+pub(super) async fn dial_links(
+    links: &[UplinkSpec],
+    legacy_answers: &[SocketAddr],
+    receiver: ReceiverEndpoint<'_>,
+    binder: &Arc<dyn UplinkBinder>,
+    conn_io: &mut ConnIoMap,
+) -> SmallVec<SrtlaConnection, 4> {
+    let (receiver_host, receiver_port) = receiver.host_port();
     let mut connections = SmallVec::new();
     for spec in links {
-        let dialed = match select_remote_for_source(answers, spec.ip) {
-            Ok(remote) => connect_uplink(spec, remote, receiver_host, receiver_port, binder).await,
+        debug!("dialing uplink {}", spec.origin());
+        let remote = match receiver {
+            ReceiverEndpoint::Legacy { .. } => select_remote_for_source(legacy_answers, spec.ip),
+            ReceiverEndpoint::Pair(pair) => pair.destination(spec.ip).map_err(Into::into),
+        };
+        let dialed = match remote {
+            Ok(remote) => {
+                let pair_host;
+                let host = match receiver {
+                    ReceiverEndpoint::Legacy { .. } => receiver_host,
+                    ReceiverEndpoint::Pair(_) => {
+                        pair_host = match remote {
+                            SocketAddr::V4(addr) => addr.ip().to_string(),
+                            SocketAddr::V6(addr) => format!("[{}]", addr.ip()),
+                        };
+                        &pair_host
+                    }
+                };
+                connect_uplink(spec, remote, host, receiver_port, binder).await
+            }
             Err(e) => Err(e),
         };
         match dialed {
             Ok((mut conn, io)) => {
                 conn.set_link_weight(spec.weight);
-                info!("added uplink {} (weight {})", conn.label, conn.link_weight);
                 conn_io.insert(conn.conn_id, io);
                 connections.push(conn);
             }
@@ -381,18 +547,9 @@ async fn connect_uplink(
     use rand::RngCore;
 
     let mut egress = EgressLifecycle::for_spec(spec.iface.as_ref());
-    // Re-resolve the interface by NAME before every socket creation: a replug
-    // leaves the old ifindex describing nothing, and SO_BINDTODEVICE freezes
-    // whatever index it is handed at setsockopt time.
-    egress
-        .resolve_for_bind(&SystemIfaceResolver)
-        .map_err(|fault| anyhow::anyhow!("egress unavailable ({})", fault.as_str()))?;
+    resolve_new_binding(&mut egress)?;
     let link_binder = link_binder_for(spec, binder);
-
-    let sock = create_uplink_socket(spec.ip)?;
-    link_binder.bind(&sock, spec.ip)?;
-    sock.set_nonblocking(true)?;
-    let socket = Arc::new(BatchUdpSocket::new(sock, remote)?);
+    let socket = bind_uplink(spec, remote, &*link_binder, &mut egress)?;
 
     let conn_id = rand::rng().next_u64();
     let label = spec.label(receiver_host, receiver_port);
@@ -407,6 +564,45 @@ async fn connect_uplink(
         route_health,
     };
     Ok((conn, io))
+}
+
+fn resolve_new_binding(egress: &mut EgressLifecycle) -> Result<()> {
+    egress
+        .resolve_for_bind(&SystemIfaceResolver)
+        .map_err(|fault| anyhow::anyhow!("egress unavailable ({})", fault.as_str()))?;
+    Ok(())
+}
+
+fn bind_uplink(
+    spec: &UplinkSpec,
+    remote: SocketAddr,
+    binder: &dyn UplinkBinder,
+    egress: &mut EgressLifecycle,
+) -> Result<Arc<BatchUdpSocket>> {
+    let sock = create_uplink_socket(spec.ip)?;
+    binder.bind(&sock, spec.ip)?;
+    sock.set_nonblocking(true)?;
+    #[cfg(target_os = "linux")]
+    let device_bound = spec
+        .iface
+        .as_ref()
+        .filter(|_| spec.link_id.is_some())
+        .map(|iface| {
+            sock.device().ok().flatten().as_deref() == Some(iface.as_str().as_bytes())
+                && sock
+                    .local_addr()
+                    .ok()
+                    .and_then(|addr| addr.as_socket())
+                    .is_some_and(|addr| addr.ip() == spec.ip.to_canonical() && addr.port() != 0)
+        });
+    let socket = Arc::new(BatchUdpSocket::new(sock, remote)?);
+    #[cfg(target_os = "linux")]
+    if let Some(known) = device_bound {
+        egress.install_device_observation(known, &SystemIfaceResolver);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = egress;
+    Ok(socket)
 }
 
 /// The binder this link's socket is created with.
@@ -428,7 +624,7 @@ fn link_binder_for(spec: &UplinkSpec, default: &Arc<dyn UplinkBinder>) -> Arc<dy
 /// interface to observe, so it stays `Unknown` rather than claiming anything.
 fn observe_route_for(spec: &UplinkSpec) -> RouteHealth {
     spec.iface.as_ref().map_or(RouteHealth::Unknown, |iface| {
-        crate::net::observe_default_route(iface.as_str())
+        crate::net::observe_default_route_for_source(iface.as_str(), spec.ip)
     })
 }
 
@@ -454,12 +650,14 @@ pub fn recover_connection(conn: &mut SrtlaConnection, seq_tracker: &mut Sequence
 pub async fn reconnect_uplink(
     conn: &mut SrtlaConnection,
     io: &mut ConnIo,
-    receiver_host: &str,
+    legacy_host: Option<&str>,
     seq_tracker: &mut SequenceTracker,
     now: u64,
 ) -> Result<()> {
     rebuild_uplink_socket(conn, io, seq_tracker, now)?;
-    spawn_receiver_dns_drift_check(receiver_host, io.remote, now);
+    if let Some(host) = legacy_host {
+        spawn_receiver_dns_drift_check(host, io.remote, now);
+    }
     Ok(())
 }
 
@@ -478,18 +676,17 @@ pub(super) fn rebuild_uplink_socket(
     seq_tracker: &mut SequenceTracker,
     now: u64,
 ) -> Result<()> {
-    // The interface is re-resolved by NAME here, never carried over: the socket
-    // being replaced may be holding an ifindex that stopped describing the
-    // device, which is the one failure `SO_BINDTODEVICE` cannot recover from.
-    io.egress
-        .resolve_for_bind(&SystemIfaceResolver)
-        .map_err(|fault| anyhow::anyhow!("egress unavailable ({})", fault.as_str()))?;
+    // Do not install the provisional ifindex or a new proof on the old socket.
+    io.egress.revoke_proof();
+    let mut egress = EgressLifecycle::for_spec(io.spec.iface.as_ref());
+    if let Err(error) = resolve_new_binding(&mut egress) {
+        io.egress.mark_removed();
+        return Err(error);
+    }
+    let socket = bind_uplink(&io.spec, io.remote, &*io.binder, &mut egress)?;
+    io.egress = egress;
+    io.socket = socket;
     io.route_health = observe_route_for(&io.spec);
-
-    let sock = create_uplink_socket(conn.local_ip)?;
-    io.binder.bind(&sock, conn.local_ip)?;
-    sock.set_nonblocking(true)?;
-    io.socket = Arc::new(BatchUdpSocket::new(sock, io.remote)?);
 
     conn.reset_for_reconnect(now);
     // A reconnected link comes back with an empty packet log, so the tracker
@@ -1028,4 +1225,165 @@ mod tests {
         let err = sock.send_to(b"x", &v6.into()).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EAFNOSUPPORT));
     }
+}
+#[tokio::test]
+async fn a_failed_required_reload_bind_keeps_the_original_pair_pool() {
+    use std::sync::Mutex;
+
+    struct FailSecond(Mutex<Vec<IpAddr>>);
+    impl UplinkBinder for FailSecond {
+        fn bind(&self, socket: &socket2::Socket, ip: IpAddr) -> Result<()> {
+            let mut attempts = self.0.lock().unwrap();
+            attempts.push(ip);
+            anyhow::ensure!(attempts.len() != 2, "scripted second dial failure");
+            crate::net::SourceIpBinder.bind(socket, ip)
+        }
+    }
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let receiver =
+        ReceiverEndpoint::parse("127.0.0.1", peer.local_addr().unwrap().port(), Some("::1"))
+            .unwrap();
+    let ip = "127.0.0.1".parse().unwrap();
+    let mut io = ConnIoMap::new();
+    let mut conns = dial_links(
+        &[UplinkSpec::unmapped(ip)],
+        &[],
+        receiver,
+        &(Arc::new(crate::net::SourceIpBinder) as Arc<dyn UplinkBinder>),
+        &mut io,
+    )
+    .await;
+    let now = now_ms();
+    let old = conns[0].conn_id;
+    conns[0].on_registered(now);
+    let old_sock = io[&old].socket.clone();
+    let mut selection = Some(0);
+    let mut tracker = SequenceTracker::new();
+    tracker.insert(77, old, now);
+    let binder = Arc::new(FailSecond(Mutex::new(Vec::new())));
+    let desired = ["127.0.0.2", "::1"].map(|ip| UplinkSpec::unmapped(ip.parse().unwrap()));
+    let (logs, _capture) = super::test_log::capture();
+    apply_receiver_changes(
+        &mut conns,
+        &mut io,
+        &desired,
+        receiver,
+        &mut selection,
+        &mut tracker,
+        &(binder.clone() as Arc<dyn UplinkBinder>),
+        &*crate::net::StubResolver::new(vec![]),
+        &mut SrtlaRegistrationManager::new(),
+        false,
+        || true,
+    )
+    .await;
+
+    assert_eq!(
+        *binder.0.lock().unwrap(),
+        desired.each_ref().map(|spec| spec.ip)
+    );
+    assert_eq!(conns.len(), 1);
+    assert_eq!(
+        conns[0].conn_id, old,
+        "a staged socket escaped the rejected reload"
+    );
+    assert!(conns[0].connected);
+    assert!(Arc::ptr_eq(&io[&old].socket, &old_sock));
+    assert_eq!(io.len(), 1);
+    assert_eq!(selection, Some(0));
+    assert_eq!(tracker.get(77, now), Some(old));
+    let trace = logs.text();
+    assert!(trace.contains("reload rejected: only 1 of 2"), "{trace}");
+    assert!(!trace.contains("added uplink"), "{trace}");
+
+    let legacy =
+        ReceiverEndpoint::parse("127.0.0.1", peer.local_addr().unwrap().port(), None).unwrap();
+    let binder = Arc::new(FailSecond(Mutex::new(Vec::new())));
+    let resolver = crate::net::StubResolver::new(vec![Some(vec!["[::1]:9".parse().unwrap()])]);
+    assert!(
+        apply_receiver_changes(
+            &mut conns,
+            &mut io,
+            &desired,
+            legacy,
+            &mut selection,
+            &mut tracker,
+            &(binder.clone() as Arc<dyn UplinkBinder>),
+            &*resolver,
+            &mut SrtlaRegistrationManager::new(),
+            false,
+            || true,
+        )
+        .await
+        .is_some()
+    );
+    assert_eq!(*binder.0.lock().unwrap(), desired.map(|spec| spec.ip));
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].local_ip, "127.0.0.2".parse::<IpAddr>().unwrap());
+    assert!(!io.contains_key(&old));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn committed_mapped_move_keeps_logical_bytes_but_not_old_socket_state() {
+    use crate::bind_map::{IfaceName, LinkId};
+
+    let receiver = ReceiverEndpoint::parse("127.0.0.1", 9, Some("::1")).unwrap();
+    let spec = |id: &str, ip: &str| UplinkSpec {
+        ip: ip.parse().unwrap(),
+        iface: Some(IfaceName::parse("lo").unwrap()),
+        link_id: Some(LinkId::parse(id).unwrap()),
+        weight: 1,
+    };
+    let initial = [spec("survivor", "127.0.0.1"), spec("moving", "127.0.0.2")];
+    let binder: Arc<dyn UplinkBinder> = Arc::new(crate::net::SourceIpBinder);
+    let mut io = ConnIoMap::new();
+    let mut conns = dial_links(&initial, &[], receiver, &binder, &mut io).await;
+    let now = now_ms();
+    let ids = [conns[0].conn_id, conns[1].conn_id];
+    let sockets = ids.map(|id| io[&id].socket.clone());
+    let epochs = [conns[0].srtla_ack_epoch(), conns[1].srtla_ack_epoch()];
+    let mut tracker = SequenceTracker::new();
+    for (i, conn) in conns.iter_mut().enumerate() {
+        conn.on_registered(now);
+        conn.queue_data_packet(&[0; 64], Some(17 + i as u32), now);
+        tracker.insert(17 + i as u32, conn.conn_id, now);
+    }
+    let mut reg = SrtlaRegistrationManager::new();
+    reg.build_reg1_for(ids[0], now);
+    let mut selected = Some(1);
+    let desired = [initial[0].clone(), spec("moving", "::1")];
+    let retired = apply_receiver_changes(
+        &mut conns,
+        &mut io,
+        &desired,
+        receiver,
+        &mut selected,
+        &mut tracker,
+        &binder,
+        &*crate::net::StubResolver::new(vec![]),
+        &mut reg,
+        true,
+        || true,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(&retired[..], &[ids[1]]);
+    assert_eq!([conns[0].conn_id, conns[1].conn_id], ids);
+    assert_eq!(
+        [conns[0].session_bytes_sent(), conns[1].session_bytes_sent()],
+        [64, 64]
+    );
+    assert!(Arc::ptr_eq(&io[&ids[0]].socket, &sockets[0]));
+    assert!(!Arc::ptr_eq(&io[&ids[1]].socket, &sockets[1]));
+    assert_eq!(io[&ids[1]].remote, "[::1]:9".parse().unwrap());
+    assert_eq!(conns[0].srtla_ack_epoch(), epochs[0]);
+    assert_ne!(conns[1].srtla_ack_epoch(), epochs[1]);
+    assert!(conns[0].connected);
+    assert!(!conns[1].connected);
+    assert_eq!(tracker.get(17, now), Some(ids[0]));
+    assert_eq!(tracker.get(18, now), None);
+    assert_eq!(reg.pending_reg2_conn(), Some(ids[0]));
+    assert_eq!(selected, None);
 }

@@ -299,6 +299,9 @@ and finish in either order.
 - A newer read counts even when it fails. It is adopted as a failure (the running links
   stay, §6), and an older usable read that finishes after it is still dropped, because
   it describes files the writer has since replaced.
+- The newest completed read supersedes an older candidate still queued or staging.
+  A failed dial or a coherent zero-row result advances the read-order fence, not
+  the applied mapping watermark or active report.
 - A reload read is validated without the `generation` rule (§3). When it is adopted, the
   rule is checked against the mapping applied by then, not the one current when the read
   started. So two overlapping reads that started against the same older mapping cannot
@@ -389,6 +392,16 @@ happens to have no duplicates. Falling back to legacy in that case would silentl
 per-interface egress pinning from every link of a live, working bond — a worse outcome
 than continuing on the last known-good mapping. A degraded reload changes nothing about
 the running bond except its reported status.
+
+The retained pool is the installed subset, not every row in the last coherent map.
+The full coherent map is still the generation watermark. Startup publishes the report
+with the successfully bound rows; a reload publishes a new mapped report with the new
+live rows only after all required sockets bind. After the read-order fence, the sender
+rechecks the current binding for every kept and newly bound socket before modifying
+the pool. This is a read-only check, not a guarantee against later interface changes.
+A stale binding at that point rejects the reload without changing the pool or its
+report. A coherent empty pool does not commit. Installation and exclusion logs
+describe the installed result, not a staged candidate.
 
 ### 6.3 ABSENT — `--bind-map` was not supplied
 

@@ -430,7 +430,7 @@ fn handle_method(
         "get_stats" => {
             let stats = stats
                 .ok_or_else(|| ErrorObject::new(INTERNAL_ERROR, "stats provider not registered"))?;
-            serde_json::to_value(stats.get()).map_err(|e| ErrorObject {
+            stats.control_snapshot().map_err(|e| ErrorObject {
                 code: INTERNAL_ERROR,
                 message: "failed to serialize stats".into(),
                 data: Some(Value::String(e.to_string())),

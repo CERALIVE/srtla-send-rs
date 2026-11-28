@@ -54,6 +54,11 @@ pub struct Capabilities {
     pub conn_timeout_ms: bool,
     /// Accepted `--mode` / `set_mode` values.
     pub modes: [&'static str; 2],
+    /// Version of the ADR-003 sidecar syntax, independent of platform support.
+    pub bind_map_schema_version: u32,
+    /// Whether the binary supports pinning literal receiver destinations by family.
+    pub receiver_endpoint_pair: bool,
+    pub receiver_endpoint_pair_version: u32,
 }
 
 /// The full document written to stdout by `--capabilities-json`.
@@ -79,6 +84,9 @@ pub fn capability_document() -> CapabilityDocument {
             control_socket_jsonrpc: cfg!(unix),
             conn_timeout_ms: true,
             modes: MODES,
+            bind_map_schema_version: crate::bind_map::BIND_MAP_SCHEMA_VERSION,
+            receiver_endpoint_pair: true,
+            receiver_endpoint_pair_version: 1,
         },
     }
 }
@@ -129,10 +137,13 @@ mod tests {
             keys,
             [
                 "bind_map",
+                "bind_map_schema_version",
                 "conn_timeout_ms",
                 "control_socket_jsonrpc",
                 "dry_run",
                 "modes",
+                "receiver_endpoint_pair",
+                "receiver_endpoint_pair_version",
                 "stats_file",
             ],
             "capability key set is frozen; add nothing speculative"
@@ -150,11 +161,12 @@ mod tests {
             r#"{{"schema_version":1,"binary":"srtla_send","version":"{}","capabilities":{{"bind_map":"#,
             env!("CARGO_PKG_VERSION")
         );
-        assert!(
-            line.starts_with(&expected_prefix),
-            "unexpected field order: {line}"
-        );
-        assert!(line.ends_with(r#","modes":["classic","enhanced"]}}"#));
+        assert!(line.starts_with(&format!(
+            r#"{expected_prefix}{},"stats_file":true,"dry_run":true,"control_socket_jsonrpc":{},"conn_timeout_ms":true,"modes":["classic","enhanced"],"#,
+            cfg!(target_os = "linux"),
+            cfg!(unix)
+        )), "unexpected field order: {line}");
+        assert!(line.ends_with(r#","bind_map_schema_version":1,"receiver_endpoint_pair":true,"receiver_endpoint_pair_version":1}}"#));
     }
 
     #[test]

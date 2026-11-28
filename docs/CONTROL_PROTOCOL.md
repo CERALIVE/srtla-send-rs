@@ -90,6 +90,17 @@ Result:
 
 Return per-link telemetry (the JSON previously returned by `stats`).
 
+#### Current socket binding
+
+`links[].socket_binding_current` is optional. For a known device-bound
+mapped socket, `true` means its binding has not been observed to fail; this
+can be true before REG3. The same published row reads `false` once binding
+loss or retirement is observed, without waiting for the next stats tick.
+Unmapped rows and rows without binding proof omit the field. Each sample
+describes that row's socket generation, not a replacement. The request
+does not inspect the host or prove future validity, route health, receiver
+registration, or media delivery.
+
 #### Arrival reports per link
 
 The receiver acknowledges each data packet in an SRTLA ACK sent back on the link the packet arrived on (irlserver/srtla `register_packet`, BELABOX `srtla_rec`, both in batches of 10). Counting those entries on the link the ACK came back on tells which path the receiver actually heard from. The sender's own counters (`bitrate_bytes_per_sec`, `in_flight`) only say what it put on a link, and cumulative SRT ACKs and NAKs, which the receiver sends on every link of the group, prune its packet logs.
@@ -143,7 +154,7 @@ Topics currently implemented:
 
 | Topic | Data | Cadence |
 | --- | --- | --- |
-| `stats` | Full `StatsSnapshot` (same shape as `get_stats`) | Once per second, aligned with housekeeping |
+| `stats` | Full `StatsSnapshot`, without the `get_stats`-only binding field | Once per second, aligned with housekeeping |
 | `priority.window` | `{ at_ms, window_ms, deadline_ms }` | Once per keyframe window from the priority sidecar |
 
 Subscriptions live for the life of the connection. Dropping the socket cancels every subscription it owns.

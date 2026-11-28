@@ -13,9 +13,32 @@ Two workflows. Both build on the pinned nightly; neither publishes a binding.
 - **`release.yml`** (tag push `v*`): the full gate plus `loom` and `miri`, then
   `build-deb` inside **`debian:bookworm-slim`** for both arches. Each ELF's versioned
   imports are inspected and anything above **`GLIBC_2.36`** (Debian 12, the device
-  image) fails the job. Both `.deb`s and `.sha256`s are attached to the GitHub release
-  and the APT reindex is dispatched for component `srtla`. Never move the release build
-  back onto the raw runner userspace.
+  image) fails the job. Never move the release build back onto the raw runner userspace.
+
+Each build leg uploads one named root (`srtla-arm64-deb` or `srtla-amd64-deb`)
+containing exactly `srtla_<version>_<arch>.deb`, `srtla_<arch>.deb.sha256`, and
+`srtla_<arch>.manifest.json`. The leg emits the SHA-256 of its manifest as its own
+job output, separate from the artifact transport. The release job rejects extra,
+missing, duplicate or misplaced entries and verifies the manifest against that
+independent output before trusting its claims.
+
+The manifest binds the tag and peeled source commit to the Cargo version, package
+control fields and exact executable payload. The build checks the ELF machine,
+interpreter and GLIBC imports and records the transitive `DT_NEEDED` closure with
+library hashes from Bookworm. At attachment the job reopens the Debian payload and
+checks the ELF and graph against the independently bound manifest; it does not
+resolve the libraries against the Ubuntu release runner.
+
+The release job refuses an existing release or draft for the tag. After creation
+it requires a finalized stable release, an exact inventory of six uploaded assets
+with matching GitHub-reported SHA-256 digests across all pages, and a still-matching
+peeled tag before the existing stable `apt-reindex` for `srtla`.
+This is an as-of-dispatch guard, not an immutability or replay guarantee: APT
+fetches by tag in a later run. A failed readback may leave a new release, but does
+not dispatch; rerunning does not repair an existing release automatically.
+
+PR CI checks real synthetic C ELF/DEB fixtures and passive readback inputs only.
+These tests do not create a release or qualify Bookworm Rust artifacts or APT.
 
 `ci/build-deb.sh` is the single source of truth for the package: **Package `srtla`**,
 binary at `/usr/bin/srtla_send`, `Architecture` `arm64`/`amd64`, filename

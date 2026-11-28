@@ -143,6 +143,11 @@ impl SrtlaRegistrationManager {
             ProbingState::Probing | ProbingState::WaitingForProbes
         )
     }
+
+    /// Check at reply publication, before a later service-time expiry.
+    pub fn accepts_probe_at(&self, now: u64) -> bool {
+        self.is_probing() && now < self.pending_timeout_at_ms
+    }
 }
 
 // Test-only accessor methods for probing. Gated on `test-internals` (not just

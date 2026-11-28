@@ -14,6 +14,7 @@ from typing import Final
 
 import yaml
 
+from release_asset_workflow_contract import ReleaseAssetWorkflowContractTests
 from workflow_authority_contract_test import WorkflowAuthorityContractTests
 from workflow_contract import JobStatus, load_workflow, simulate, transitive_needs
 
@@ -52,7 +53,10 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         )
         compatibility_check = steps["Verify device GLIBC compatibility"]["run"]
         self.assertIn('"${{ matrix.objdump }}" -T', compatibility_check)
-        self.assertIn('dpkg --compare-versions "${required_glibc#GLIBC_}" gt "2.36"', compatibility_check)
+        self.assertIn(
+            'dpkg --compare-versions "${required_glibc#GLIBC_}" gt "2.36"',
+            compatibility_check,
+        )
         cache = next(
             step
             for step in build_deb["steps"]
@@ -181,9 +185,9 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                         )
                     )
 
-    def test_failed_rust_gate_skips_every_release_publication(self) -> None:
+    def test_failed_prerequisite_skips_every_release_publication(self) -> None:
         workflow = load_workflow(RELEASE)
-        for failed_gate in ("test", "loom", "miri"):
+        for failed_gate in ("test", "loom", "miri", "build-deb"):
             outcome = simulate(workflow, ((failed_gate, JobStatus.FAILURE),))
             for publication_job in workflow.publication_jobs:
                 self.assertEqual(
@@ -201,22 +205,6 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertEqual(release.triggers, frozenset(("push",)))
         for job in release.publication_jobs:
             self.assertEqual(job.job_id, "release")
-
-    def test_release_publishes_the_srtla_package_artifacts(self) -> None:
-        with RELEASE.open(encoding="utf-8") as workflow_file:
-            workflow = yaml.safe_load(workflow_file)
-
-        steps = {step["name"]: step for step in workflow["jobs"]["release"]["steps"]}
-        attach = steps["Create release and attach .debs"]["with"]["files"]
-        for architecture in ("arm64", "amd64"):
-            self.assertIn(f"release-assets/srtla_*_{architecture}.deb", attach)
-        # The retired transitional artifact prefix. Built by concatenation so
-        # the literal never appears in the tree (the docs gate greps for it).
-        retired_prefix = "srtla-send-rs" + "_"
-        self.assertNotIn(retired_prefix, attach)
-
-        dispatch = steps["Trigger APT reindex"]["with"]["client-payload"]
-        self.assertIn('"component":"srtla"', dispatch)
 
     def test_publication_jobs_never_override_failed_dependencies(self) -> None:
         workflow = load_workflow(RELEASE)
@@ -243,6 +231,12 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertTrue(
             gate.has_command("bash", "scripts/deb_version_ordering_test.sh")
         )
+        self.assertTrue(
+            gate.has_command("bash", "scripts/netns_test_gate_contract_test.sh")
+        )
+        self.assertTrue(
+            gate.has_command("bash", "scripts/release_artifact_contract_test.sh")
+        )
         all_features = tuple(
             command
             for command in gate.commands("cargo")
@@ -252,22 +246,27 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertTrue(all_features[0].has_arguments("--workspace"))
         self.assertTrue(all_features[0].is_bounded)
 
-    def test_ci_declares_no_javascript_runtime(self) -> None:
+    def test_ci_and_release_declare_no_javascript_runtime(self) -> None:
         # Every gate here is Rust, Python-via-uv, or bash. A JS runtime in this
         # workflow would only ever be there to serve a publish track that this
         # repository does not have.
-        workflow = load_workflow(CI)
-        for job in workflow.jobs:
-            with self.subTest(job=job.job_id):
-                for step in job.steps:
-                    action = step.action or ""
-                    self.assertFalse(action.startswith("actions/setup-node"))
-                    self.assertFalse(action.startswith("oven-sh/setup-bun"))
-                self.assertEqual(job.commands("npm"), ())
-                self.assertEqual(job.commands("bun"), ())
+        for path in (CI, RELEASE):
+            workflow = load_workflow(path)
+            for job in workflow.jobs:
+                with self.subTest(workflow=path.name, job=job.job_id):
+                    for step in job.steps:
+                        action = step.action or ""
+                        self.assertFalse(action.startswith("actions/setup-node"))
+                        self.assertFalse(action.startswith("oven-sh/setup-bun"))
+                    self.assertEqual(job.commands("npm"), ())
+                    self.assertEqual(job.commands("bun"), ())
 
 
-__all__ = ("ReleaseWorkflowContractTests", "WorkflowAuthorityContractTests")
+__all__ = (
+    "ReleaseAssetWorkflowContractTests",
+    "ReleaseWorkflowContractTests",
+    "WorkflowAuthorityContractTests",
+)
 
 
 if __name__ == "__main__":

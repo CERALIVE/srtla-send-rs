@@ -21,6 +21,9 @@
   `SubscriptionHub` (`src/subscriptions.rs`) keeps no last frame, so a subscriber that
   needs immediate state calls `get_stats` once after subscribing. `src/control.rs`,
   `docs/CONTROL_PROTOCOL.md`, `docs/adr/ADR-004-control-dialect.md`.
+  Known installed mapped bindings can also carry `socket_binding_current` in
+  `get_stats` only. This samples the published generation's revocable binding
+  proof before or after REG3; subscriptions, file and capability output omit it.
 - **`--capabilities-json` is the pre-spawn probe.** One line of JSON on stdout, exit
   `0`, before logging is initialized, no socket bound, no file written. Frozen key set:
   `bind_map`, `stats_file`, `dry_run`, `control_socket_jsonrpc`, `conn_timeout_ms`,
@@ -29,6 +32,9 @@
   half is the caller's: any non-zero exit, unparseable output, or timeout means NO
   SUPPORT, so fall back to the legacy spawn. Never match on the code or the message.
   `src/capabilities.rs`, `tests/capabilities_probe.rs`.
+  [ADR-005](../adr/ADR-005-receiver-endpoint-pair.md) adds
+  `bind_map_schema_version`, `receiver_endpoint_pair`, and
+  `receiver_endpoint_pair_version` without changing schema version 1 or the RPC method.
 - **Telemetry contract (`--stats-file <path>`, `--stats-file-interval <ms>`, ADR-001 +
   ADR-002 + ADR-003).** Opt-in: absent means no file is ever written. A newline-free
   JSON document, atomically published (temp sibling, `fsync`, `rename(2)`, with the
@@ -86,9 +92,13 @@
 - **The interface is re-resolved by name every housekeeping tick.** A changed ifindex
   forces a rebind; a vanished interface puts the link in a `removed` state that waits
   for a reload; an `ENODEV` send does the same from the data path. Per-interface
-  default-route presence is observed read-only from `/proc/net/route` and reported on
-  its own axis (a lost route is a `WARN`, a regained one an `INFO`; `Unknown` crossings
-  are silent). No policy routing is ever installed. `src/net/egress.rs`,
+  default entries are observed read-only in the effective source family's table:
+  `/proc/net/route` for IPv4 and mapped IPv4, `/proc/net/ipv6_route` for native IPv6.
+  A native IPv6 entry must be up, not a reject route, and either unrestricted or match
+  the source prefix. The separate status axis warns on loss of a matching entry and
+  logs its return at `INFO`; unreadable tables yield `Unknown`, whose crossings are
+  silent. Observation is not policy selection, reachability or registration, and
+  no policy routing is ever installed. `src/net/egress.rs`,
   `src/net/route.rs`, `src/sender/egress_tick.rs`.
 - **A `SIGHUP` with `--bind-map` runs the sidecar read off the forwarding loop**
   (`src/sender/links.rs`), because a retried mismatch could otherwise stall forwarding
@@ -102,7 +112,7 @@
   re-handshake) and rebuilds the pool in file order. A reload resolving to zero valid
   source IPs is refused with a specific log and the stream keeps running on the
   existing links (`src/sender/reload.rs`).
-- **Receiver address per family (upstream `5a9ae03`, `208fb98`, `46d3c99`).** The
+- **Legacy receiver address per family (upstream `5a9ae03`, `208fb98`, `46d3c99`).** The
   receiver name is looked up once for the bond, and each uplink dials the first answer in
   its own address family; an uplink whose family the answers lack is not dialed. A reload
   pins new uplinks to the bond's current address in their family and looks up only a
@@ -114,6 +124,12 @@
   keeps its written form as identity and label (`src/net/socket.rs`,
   `src/sender/connections.rs`). A host callback binder still receives the written
   address and must normalise it itself if it binds an address.
+- **Opt-in pinned receiver pair.** `docs/adr/ADR-005-receiver-endpoint-pair.md`
+  defines the literal destination selection and capability boundary. The pair
+  bypasses destination DNS and excludes mapped IPv4 sources. Registration
+  uses successful-write receipts for each current socket and a receiver-driven
+  timeout. Capability output does not attest live registration, transactional
+  pool adoption or D2 binding proof.
 - **The local listener is pinned to one encoder source (upstream `c1327dc`).** The pin
   is the full source address and port. Datagrams from any other source are dropped,
   including the same encoder after a port change mid-stream; another source takes the

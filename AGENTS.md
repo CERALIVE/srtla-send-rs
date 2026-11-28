@@ -54,6 +54,7 @@ bash scripts/check-doc-refs.sh
 ```
 
 Eight Miri filters, cross-channel/OS lanes, privileged netns prerequisites, stall-latch fixtures and RTT sample eligibility: [full gate contract](docs/agents/build-gate.md).
+For the native and dual-architecture Debian checks, use the [offline release fixture commands](docs/agents/build-gate.md#offline-release-fixtures).
 
 ## WHERE TO LOOK
 
@@ -64,8 +65,9 @@ Eight Miri filters, cross-channel/OS lanes, privileged netns prerequisites, stal
 | UPSTREAM RELATIONSHIP | [upstream-relationship.md](docs/agents/upstream-relationship.md) |
 | PINNED TOOLCHAIN | [pinned-toolchain.md](docs/agents/pinned-toolchain.md) |
 | PARITY CONTRACT (CeraUI depends on every bullet; change only with a versioned decision) | [parity-contract-ceraui-depends-on-every-bullet-change-only-w.md](docs/agents/parity-contract-ceraui-depends-on-every-bullet-change-only-w.md) |
+| `--receiver-ipv6`: pinned endpoints, registration receipts, REG1/retry timeout and route observation | [ADR-005](docs/adr/ADR-005-receiver-endpoint-pair.md) |
 | BUILD / GATE | [build-gate.md](docs/agents/build-gate.md) |
-| CI / PACKAGING | [ci-packaging.md](docs/agents/ci-packaging.md) |
+| CI / PACKAGING: Debian build, release artifacts and APT handoff | [ci-packaging.md](docs/agents/ci-packaging.md) |
 | CODEBASE (upstream layout + the CERALIVE additions) | [codebase-upstream-layout-the-ceralive-additions.md](docs/agents/codebase-upstream-layout-the-ceralive-additions.md) |
 | ANTI-PATTERNS | [anti-patterns.md](docs/agents/anti-patterns.md) |
 | DOCS DISCIPLINE (Rule A) | [docs-discipline-rule-a.md](docs/agents/docs-discipline-rule-a.md) |
@@ -82,8 +84,9 @@ Eight Miri filters, cross-channel/OS lanes, privileged netns prerequisites, stal
 - Keep bytes_sent_total process-monotonic in bytes; never reset on replacement or reload, never treat missing as zero.
 - Arrival-report totals belong to one connection object and are compared only within one srtla_ack_epoch; never present them as goodput.
 - Capability probe keys are frozen; nonzero exit, malformed output or timeout means no support, regardless of error wording.
-- --bind-map stays optional; IP-list bytes stay unchanged; degraded reload retains the last valid mapped pool; an overlapping reload never applies an older or conflicting read over a newer one.
+- --bind-map stays optional; IP-list bytes stay unchanged; mapped and pinned-pair reloads are transactional. Degradation retains installed rows, and a newer read outcome fences older completions. Recheck the pair cutoff at commit per ADR-005.
 - Stable identity is link_id, not IP or (ip, iface); mapped sockets bind both interface and source IP.
+- `socket_binding_current` is a revocable observation for an installed mapped socket, projected only by `get_stats` (ADR-004).
 - Never install policy routes or silently source-filter upstream's unconnected uplink sockets.
 - Each uplink dials the receiver answer in its own family (an IPv4-mapped source is IPv4, in both binders); reloads pin to the bond's address per family; the listener is pinned to one encoder source (released only by an induction after 1 s of silence); the control socket is owner-only. Details: parity contract.
 - Install the signal handlers, then bind the local listener, before reading the IP list or dialing uplinks, and log the address it bound; empty startup waits for SIGHUP, never crash-loops.

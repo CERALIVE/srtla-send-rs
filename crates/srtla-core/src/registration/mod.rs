@@ -497,6 +497,27 @@ impl SrtlaRegistrationManager {
         self.pending_reg2_conn
     }
 
+    /// Release a REG1 reservation when no request left the installed socket.
+    pub fn cancel_reg1(&mut self, conn_id: u64) {
+        if self.pending_reg2_conn == Some(conn_id) {
+            self.pending_reg2_conn = None;
+            self.pending_timeout_at_ms = 0;
+        }
+    }
+
+    /// The pair shell uses this when its matching group request is retired.
+    pub fn cancel_reg3(&mut self, conn_id: u64) {
+        self.revoke_reg3_grant(conn_id);
+    }
+
+    /// A group miss consumes the group's grant, never a probe slot.
+    pub fn pair_group_missing(&mut self, conn_id: u64, now: u64) {
+        self.revoke_reg3_grant(conn_id);
+        if !self.is_probing() {
+            self.handle_reg_ngp(conn_id, now);
+        }
+    }
+
     pub fn clear_pending_if_timed_out(&mut self, now_ms_value: u64) -> Option<u64> {
         if let Some(conn_id) = self.pending_reg2_conn
             && self.pending_timeout_at_ms != 0

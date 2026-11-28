@@ -52,6 +52,13 @@ and nothing in ADR-001's transport section is re-ported:
    consumer parsing a newer document and a newer consumer parsing an older one both
    succeed.
 
+Only `get_stats` can include `links[].socket_binding_current`. The response
+samples revocable proof for each published mapped row and socket generation.
+A known binding is current before registration and remains false after
+observed loss or retirement; unknown or unmapped rows omit the key. A
+replacement needs its own proof. This is not continuous interface monitoring.
+The stats file, the `stats` topic and the capability document are unchanged.
+
 Neither shape removes, renames, or retypes anything upstream defines. A client written
 against upstream's dialect keeps working against a CERALIVE build.
 
@@ -66,7 +73,7 @@ honestly (it has no socket to enumerate), and a live consumer needs it to featur
 in one round trip.
 
 ```json
-{"schema_version":1,"binary":"srtla_send","version":"4.0.1","capabilities":{"bind_map":true,"stats_file":true,"dry_run":true,"control_socket_jsonrpc":true,"conn_timeout_ms":true,"modes":["classic","enhanced"]}}
+{"schema_version":1,"binary":"srtla_send","version":"4.2.0","capabilities":{"bind_map":true,"stats_file":true,"dry_run":true,"control_socket_jsonrpc":true,"conn_timeout_ms":true,"modes":["classic","enhanced"],"bind_map_schema_version":1,"receiver_endpoint_pair":true,"receiver_endpoint_pair_version":1}}
 ```
 
 Apart from `methods`, the runtime result and the probe output are the **same document**.
@@ -76,7 +83,8 @@ socket can never be told two different things. This is pinned by
 `methods` from the RPC result and asserts equality with `capabilities::capability_json()`.
 
 The capability key set is **frozen**: `bind_map`, `stats_file`, `dry_run`,
-`control_socket_jsonrpc`, `conn_timeout_ms`, `modes`. Nothing speculative is added. The
+`control_socket_jsonrpc`, `conn_timeout_ms`, `modes`, and the three additions in
+[ADR-005](ADR-005-receiver-endpoint-pair.md). Nothing speculative is added. The
 set may grow later — a consumer ignores keys it does not know — but growth is a deliberate
 decision, and `capability_key_set_is_frozen` fails on an accidental one.
 

@@ -30,6 +30,7 @@ use srtla_core::selection::link_cc::{CcState, LinkCcSnapshot};
 use srtla_core::utils::now_ms;
 
 use crate::config::ConfigSnapshot;
+use crate::net::BindingProof;
 
 /// Per-link statistics.
 ///
@@ -344,9 +345,7 @@ pub struct StatsSnapshot {
     /// (`disposition`). Flattened so both appear at the top level of `get_stats`
     /// and of the telemetry document under their own names.
     ///
-    /// Composed by [`SharedStats::get`] from its own lock rather than rebuilt in
-    /// [`SharedStats::update`]: the snapshot is rebuilt on every ~1 s
-    /// housekeeping tick while this changes only on a reload.
+    /// Published with the installed rows.
     #[serde(flatten)]
     pub bind_map: crate::bind_map::BindMapReport,
 }
@@ -378,6 +377,12 @@ impl Default for StatsSnapshot {
 pub struct LinkIdentity {
     pub iface: Option<String>,
     pub link_id: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct LinkPublication {
+    pub identity: LinkIdentity,
+    pub binding: Option<BindingProof>,
 }
 
 /// Monotonic bond-level byte accumulator behind [`StatsSnapshot::session_bytes_sent`].
@@ -427,32 +432,34 @@ impl SessionBytes {
 /// Read by config handler when `stats` command is received.
 #[derive(Clone, Default)]
 pub struct SharedStats {
-    inner: Arc<RwLock<StatsSnapshot>>,
+    inner: Arc<RwLock<PublishedStats>>,
     session_bytes: Arc<Mutex<SessionBytes>>,
-    /// The ADR-003 operating mode, on its OWN lock. `update` rebuilds the whole
-    /// snapshot every housekeeping tick while this changes only on a reload, so
-    /// keeping it here means a reload cannot be overwritten by the next tick and
-    /// a tick never has to know about the bind-map.
-    bind_map: Arc<RwLock<crate::bind_map::BindMapReport>>,
+}
+
+#[derive(Default)]
+struct PublishedStats {
+    snapshot: StatsSnapshot,
+    bindings: Vec<(usize, BindingProof)>,
 }
 
 impl SharedStats {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(StatsSnapshot::default())),
-            session_bytes: Arc::new(Mutex::new(SessionBytes::default())),
-            bind_map: Arc::new(RwLock::new(crate::bind_map::BindMapReport::default())),
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub fn set_bind_map(&self, report: crate::bind_map::BindMapReport) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.snapshot.bind_map = report;
         }
     }
 
-    /// Record the sender's current ADR-003 operating mode.
-    ///
-    /// Called once at startup and once per reload — never from the housekeeping
-    /// tick, which is exactly why it has its own lock.
-    pub fn set_bind_map(&self, report: crate::bind_map::BindMapReport) {
-        if let Ok(mut guard) = self.bind_map.write() {
-            *guard = report;
-        }
+    /// Bank the last bytes of a pool before any of its links are retired.
+    pub(crate) fn bank_session_bytes(&self, connections: &[SrtlaConnection]) {
+        self.session_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(connections);
     }
 
     /// Update stats from current connection state.
@@ -468,6 +475,32 @@ impl SharedStats {
         classification: Option<&ClassificationResult>,
         link_cc: Option<&HashMap<u64, LinkCcSnapshot>>,
         identities: Option<&HashMap<u64, LinkIdentity>>,
+    ) {
+        self.publish(
+            connections,
+            config,
+            classification,
+            link_cc,
+            |conn| LinkPublication {
+                identity: identities
+                    .and_then(|ids| ids.get(&conn.conn_id))
+                    .cloned()
+                    .unwrap_or_default(),
+                binding: None,
+            },
+            None,
+        );
+    }
+
+    /// Publish each row and its generation's proof with the map report.
+    pub(crate) fn publish(
+        &self,
+        connections: &[SrtlaConnection],
+        config: &ConfigSnapshot,
+        classification: Option<&ClassificationResult>,
+        link_cc: Option<&HashMap<u64, LinkCcSnapshot>>,
+        row: impl Fn(&SrtlaConnection) -> LinkPublication,
+        report: Option<&crate::bind_map::BindMapReport>,
     ) {
         let current_time_ms = now_ms();
         let quality_enabled = config.quality_enabled && !config.mode.is_classic();
@@ -490,6 +523,7 @@ impl SharedStats {
             negotiated_latency_ms: config.negotiated_latency_ms,
             ..Default::default()
         };
+        let mut bindings = Vec::new();
 
         for (idx, conn) in connections.iter().enumerate() {
             let timed_out = conn.is_timed_out(current_time_ms);
@@ -556,12 +590,15 @@ impl SharedStats {
             let in_flight_cap_pkts = cap.unwrap_or(0).max(0) as u32;
             let in_flight_cap_active = cap.map(|c| conn.in_flight_packets > c).unwrap_or(false);
 
-            let identity = identities.and_then(|m| m.get(&conn.conn_id));
+            let LinkPublication { identity, binding } = row(conn);
+            if let Some(binding) = binding {
+                bindings.push((idx, binding));
+            }
             let link = LinkStats {
                 conn_id: idx,
                 ip: conn.local_ip,
-                iface: identity.and_then(|i| i.iface.clone()),
-                link_id: identity.and_then(|i| i.link_id.clone()),
+                iface: identity.iface,
+                link_id: identity.link_id,
                 label: conn.label.clone(),
                 connected: conn.connected,
                 timed_out,
@@ -614,22 +651,39 @@ impl SharedStats {
         }
 
         if let Ok(mut guard) = self.inner.write() {
-            *guard = snapshot;
+            snapshot.bind_map = report.unwrap_or(&guard.snapshot.bind_map).clone();
+            *guard = PublishedStats { snapshot, bindings };
         }
     }
 
-    /// Get current stats snapshot, with the ADR-003 operating mode composed in
-    /// from its own lock.
+    /// Get the current, coherent stats snapshot, including ADR-003 mode.
     pub fn get(&self) -> StatsSnapshot {
-        let mut snapshot = self
-            .inner
+        self.inner
             .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        if let Ok(guard) = self.bind_map.read() {
-            snapshot.bind_map = guard.clone();
+            .map(|guard| guard.snapshot.clone())
+            .unwrap_or_default()
+    }
+
+    /// Project the current observation only for a `get_stats` reply.
+    pub(crate) fn control_snapshot(&self) -> Result<serde_json::Value, serde_json::Error> {
+        let Ok(published) = self.inner.read() else {
+            return serde_json::to_value(StatsSnapshot::default());
+        };
+        let mut result = serde_json::to_value(&published.snapshot)?;
+        if let Some(links) = result
+            .get_mut("links")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for (index, proof) in &published.bindings {
+                if let Some(row) = links
+                    .get_mut(*index)
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    row.insert("socket_binding_current".into(), proof.is_current().into());
+                }
+            }
         }
-        snapshot
+        Ok(result)
     }
 
     /// Serialize to JSON.

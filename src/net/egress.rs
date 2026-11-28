@@ -19,6 +19,7 @@
 
 use std::io;
 
+use super::binding_proof::{BindingProof, InstalledBinding};
 use crate::bind_map::IfaceName;
 
 /// Resolves an interface name to its current kernel ifindex.
@@ -127,7 +128,7 @@ pub enum EgressPoll {
 ///
 /// Owns exactly two facts: which interface this link egresses through (if any),
 /// and whether the socket currently bound to it is still trustworthy.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EgressLifecycle {
     iface: Option<IfaceName>,
     state: LinkState,
@@ -135,6 +136,20 @@ pub struct EgressLifecycle {
     /// successful resolution, or while removed.
     bound_ifindex: Option<u32>,
     rebind_requested: bool,
+    installed: Option<InstalledBinding>,
+}
+
+// Copy policy state only; the installed generation has one revoking owner.
+impl Clone for EgressLifecycle {
+    fn clone(&self) -> Self {
+        Self {
+            iface: self.iface.clone(),
+            state: self.state,
+            bound_ifindex: self.bound_ifindex,
+            rebind_requested: self.rebind_requested,
+            installed: None,
+        }
+    }
 }
 
 impl Default for EgressLifecycle {
@@ -152,6 +167,7 @@ impl EgressLifecycle {
             state: LinkState::Active,
             bound_ifindex: None,
             rebind_requested: false,
+            installed: None,
         }
     }
 
@@ -196,6 +212,70 @@ impl EgressLifecycle {
         self.rebind_requested
     }
 
+    /// Read-only check for transactional reload validation.
+    pub(crate) fn binding_is_current(&self, resolver: &dyn IfaceResolver) -> bool {
+        !self.is_removed()
+            && !self.needs_rebind()
+            && self.iface.as_ref().is_none_or(|iface| {
+                self.bound_ifindex.is_some()
+                    && self.bound_ifindex == resolver.ifindex(iface.as_str())
+            })
+    }
+
+    pub(crate) fn pair_binding_is_current(&self, resolver: &dyn IfaceResolver) -> bool {
+        !self
+            .installed
+            .as_ref()
+            .is_some_and(InstalledBinding::invalidated)
+            && self.binding_is_current(resolver)
+    }
+
+    /// Pair service cuts observe loss, even between periodic polls. A later
+    /// lookup of the same index cannot affirm a revoked generation.
+    pub(crate) fn observe_pair_binding(&self, resolver: &dyn IfaceResolver) -> bool {
+        let current = self.pair_binding_is_current(resolver);
+        if !current {
+            self.revoke_proof();
+        }
+        current
+    }
+
+    pub(crate) fn proof(&self) -> Option<&BindingProof> {
+        self.installed.as_ref().and_then(InstalledBinding::proof)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_device_observation(&mut self, known: bool, resolver: &dyn IfaceResolver) {
+        self.installed = Some(InstalledBinding::new(known));
+        self.observe_pair_binding(resolver);
+    }
+
+    pub(crate) fn revoke_proof(&self) {
+        if let Some(installed) = &self.installed {
+            installed.revoke();
+        }
+    }
+
+    /// Control sends can observe loss without adopting DATA's recovery policy.
+    pub(crate) fn observe_send_error(&self, err: &io::Error) -> Option<EgressFault> {
+        self.iface.as_ref()?;
+        let fault = classify_egress_fault(err)?;
+        self.revoke_proof();
+        Some(fault)
+    }
+
+    pub(crate) fn invalidate_binding(&mut self) {
+        self.revoke_proof();
+        self.rebind_requested = true;
+    }
+
+    pub(crate) fn mark_removed(&mut self) {
+        self.revoke_proof();
+        self.state = LinkState::Removed;
+        self.bound_ifindex = None;
+        self.rebind_requested = false;
+    }
+
     /// Re-resolve the interface by name. **Call this before every socket
     /// creation** — that is what keeps a replugged device from inheriting the
     /// previous ifindex.
@@ -206,6 +286,7 @@ impl EgressLifecycle {
         &mut self,
         resolver: &dyn IfaceResolver,
     ) -> Result<Option<u32>, EgressFault> {
+        self.revoke_proof();
         let Some(iface) = self.iface.as_ref() else {
             self.state = LinkState::Active;
             self.rebind_requested = false;
@@ -219,10 +300,8 @@ impl EgressLifecycle {
                 Ok(Some(index))
             }
             None => {
-                self.state = LinkState::Removed;
-                self.bound_ifindex = None;
                 // Nothing to rebind to; a reload, not a retry, is the way out.
-                self.rebind_requested = false;
+                self.mark_removed();
                 Err(EgressFault::InterfaceGone)
             }
         }
@@ -239,7 +318,7 @@ impl EgressLifecycle {
             Some(index) => match self.bound_ifindex {
                 Some(bound) if bound != index => {
                     self.state = LinkState::Active;
-                    self.rebind_requested = true;
+                    self.invalidate_binding();
                     EgressPoll::Reenumerated {
                         from: bound,
                         to: index,
@@ -251,9 +330,7 @@ impl EgressLifecycle {
                 }
             },
             None => {
-                self.state = LinkState::Removed;
-                self.bound_ifindex = None;
-                self.rebind_requested = false;
+                self.mark_removed();
                 EgressPoll::Removed
             }
         }
@@ -264,14 +341,9 @@ impl EgressLifecycle {
     pub fn note_send_error(&mut self, err: &io::Error) -> Option<EgressFault> {
         // An unmapped link's socket is not device-bound, so these errno values
         // carry no ifindex meaning for it — leave the legacy path untouched.
-        self.iface.as_ref()?;
-        let fault = classify_egress_fault(err)?;
+        let fault = self.observe_send_error(err)?;
         match fault {
-            EgressFault::InterfaceGone => {
-                self.state = LinkState::Removed;
-                self.bound_ifindex = None;
-                self.rebind_requested = false;
-            }
+            EgressFault::InterfaceGone => self.mark_removed(),
             EgressFault::NetworkUnreachable => self.rebind_requested = true,
         }
         Some(fault)
@@ -283,6 +355,7 @@ impl EgressLifecycle {
     pub fn adopt(&mut self, iface: Option<IfaceName>) -> bool {
         let changed = self.iface != iface;
         if changed {
+            self.revoke_proof();
             self.iface = iface;
             self.bound_ifindex = None;
             self.rebind_requested = false;

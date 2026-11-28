@@ -1,6 +1,6 @@
 // The CLI is a thin shell over the `srtla_send` library: it parses arguments,
 // starts the optional sidecars, picks an egress binder for the platform, and
-// hands off to `sender::run_sender_with_config`. Consuming the library rather
+// hands off to `sender::run_sender_with_receiver`. Consuming the library rather
 // than redeclaring its modules keeps one compilation of the tree instead of
 // two, and keeps the library's embedder-facing surface (the Android and Apple
 // binders no CLI ever constructs) from reading as dead code here.
@@ -71,6 +71,9 @@ struct Cli {
     /// Receiver UDP port to send SRTLA packets to
     #[arg(required_unless_present_any = EARLY_EXIT_FLAGS)]
     receiver_port: Option<u16>,
+    /// Pin a native IPv6 receiver at SRTLA_PORT alongside the positional IPv4 literal.
+    #[arg(long = "receiver-ipv6", value_name = "LITERAL")]
+    receiver_ipv6: Option<String>,
     /// Path to file containing newline-separated local source IPs to use for
     /// uplinks
     #[arg(required_unless_present_any = EARLY_EXIT_FLAGS)]
@@ -299,29 +302,37 @@ async fn run() -> Result<()> {
     let local_srt_port = args.local_srt_port.expect("required");
     let receiver_host = args.receiver_host.as_deref().expect("required");
     let receiver_port = args.receiver_port.expect("required");
+    let receiver = sender::ReceiverEndpoint::parse(
+        receiver_host,
+        receiver_port,
+        args.receiver_ipv6.as_deref(),
+    )?;
     let ips_file = args.ips_file.as_deref().expect("required");
 
     // `--dry-run` validates the configuration and exits before any socket is
-    // bound: the local SRT listener is bound inside `run_sender_with_config`,
+    // bound: the local SRT listener is bound inside `run_sender_with_receiver`,
     // which this path never reaches.
     if args.dry_run {
-        let report = dry_run_resolve(ips_file, receiver_host, receiver_port).await?;
-        // A degraded map is an ERROR here, not a fallback: the operator asked
-        // whether the configuration is valid, so answering "it will limp" with
-        // exit 0 would defeat the flag.
-        let mapping = match args.bind_map.as_deref() {
-            None => None,
-            Some(sidecar) => Some(
-                srtla_send::bind_map::dry_run_validate(ips_file, sidecar)
-                    .await
-                    .map_err(|e| anyhow!("bind-map is unusable ({}): {e}", e.reason()))?,
-            ),
+        let sidecar = args.bind_map.as_deref();
+        let (report, mapping) = match receiver {
+            sender::ReceiverEndpoint::Legacy { host, port } => {
+                let report = dry_run_resolve(ips_file, host, port).await?;
+                let mapping = match sidecar {
+                    Some(path) => Some(validate_dry_run_map(ips_file, path).await?),
+                    None => None,
+                };
+                (report, mapping)
+            }
+            sender::ReceiverEndpoint::Pair(pair) => dry_run_pair(ips_file, sidecar, pair).await?,
         };
         println!("dry-run: configuration valid; no sockets bound");
-        println!(
-            "receiver {receiver_host}:{receiver_port} resolves to {} address(es):",
-            report.receiver_addrs.len()
-        );
+        match receiver {
+            sender::ReceiverEndpoint::Legacy { .. } => println!(
+                "receiver {receiver_host}:{receiver_port} resolves to {} address(es):",
+                report.receiver_addrs.len()
+            ),
+            sender::ReceiverEndpoint::Pair(_) => println!("pinned receiver addresses:"),
+        }
         for addr in &report.receiver_addrs {
             println!("  {addr}");
         }
@@ -423,11 +434,10 @@ async fn run() -> Result<()> {
         on_shutdown.register(move || telemetry_file::remove(&path));
     }
 
-    let outcome = sender::run_sender_with_config(
+    let outcome = sender::run_sender_with_receiver(
         local_srt_port,
         args.listen_addr,
-        receiver_host,
-        receiver_port,
+        receiver,
         ips_file,
         args.bind_map.as_deref(),
         config,
@@ -485,6 +495,54 @@ fn spawn_telemetry_sink(
 struct DryRunReport {
     source_ips: Vec<IpAddr>,
     receiver_addrs: Vec<SocketAddr>,
+}
+
+#[cfg(not(loom))]
+async fn validate_dry_run_map(
+    ips_file: &str,
+    sidecar: &str,
+) -> Result<srtla_send::bind_map::MappedPool> {
+    // An operator asking whether the configuration is valid must see the
+    // full ADR-003 error rather than the live sender's fail-open outcome.
+    srtla_send::bind_map::dry_run_validate(ips_file, sidecar)
+        .await
+        .map_err(|e| anyhow!("bind-map is unusable ({}): {e}", e.reason()))
+}
+
+#[cfg(not(loom))]
+async fn dry_run_pair(
+    ips_file: &str,
+    sidecar: Option<&str>,
+    pair: sender::ReceiverPair<'_>,
+) -> Result<(DryRunReport, Option<srtla_send::bind_map::MappedPool>)> {
+    let (source_ips, mapping) = match sidecar {
+        Some(path) => {
+            // Both lists must come from the same generation, including after
+            // a hash-mismatch retry. Validate every row before excluding any.
+            let mut mapping = validate_dry_run_map(ips_file, path).await?;
+            mapping.rows.retain(|row| pair.accepts_source(row.ip));
+            (
+                mapping.rows.iter().map(|row| row.ip).collect(),
+                Some(mapping),
+            )
+        }
+        None => (
+            sender::read_ip_list(ips_file)
+                .await?
+                .into_iter()
+                .filter(|&ip| pair.accepts_source(ip))
+                .collect(),
+            None,
+        ),
+    };
+    let report = DryRunReport {
+        source_ips,
+        receiver_addrs: pair.addresses().to_vec(),
+    };
+    if report.source_ips.is_empty() {
+        return Err(sender::ReceiverEndpointError::NoUsableLinks.into());
+    }
+    Ok((report, mapping))
 }
 
 /// Validate the run configuration without binding any sockets.
