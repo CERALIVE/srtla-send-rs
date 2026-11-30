@@ -90,6 +90,21 @@ Result:
 
 Return per-link telemetry (the JSON previously returned by `stats`).
 
+#### Bind observation and sender process (CERALIVE, Linux)
+
+`get_stats` adds a top-level `sender_pid`: the process that answered. The control socket path is reused across launches, so a client that launched a sender can tell its own reply from another sender's.
+
+A mapped link whose socket verifiably bound to its interface also carries `bind_observation`:
+
+| field | meaning |
+| --- | --- |
+| `generation` | The socket's generation in this process. A rebuilt socket has a new one. |
+| `dev`, `inode` | The device and inode of `/proc/thread-self/net/dev_snmp6/<iface>`, read before and after the bind and identical both times. |
+| `ifindex` | The interface index the name resolved to for this bind. |
+| `birth_map` | Optional. The bind-map sidecar `generation` under which this link was admitted (startup or reload). The link keeps it across later maps it survives and across socket rebuilds. |
+
+All are decimal strings. `get_stats` re-reads the proc entry when it answers and omits the field if it no longer matches; `stats` pushes and the `--stats-file` document carry the last unretired value without re-reading it. The field disappears as soon as the socket is rebuilt, re-adopted, faults on send, or its interface poll changes. An unmapped link, a non-Linux build or a bind that could not be verified omits it. `dev` and `inode` alone do not identify an adapter: inode numbers are reused once an interface is gone. A consumer must either hold the proc entry itself from before the bind, or, for an entry it opens later, also require `ifindex` to equal the interface's current index. Linux reuses an index only when software asks for it: by creating a device with that number, or by moving one in from another network namespace, which keeps its number if it is free.
+
 #### Arrival reports per link
 
 The receiver acknowledges each data packet in an SRTLA ACK sent back on the link the packet arrived on (irlserver/srtla `register_packet`, BELABOX `srtla_rec`, both in batches of 10). Counting those entries on the link the ACK came back on tells which path the receiver actually heard from. The sender's own counters (`bitrate_bytes_per_sec`, `in_flight`) only say what it put on a link, and cumulative SRT ACKs and NAKs, which the receiver sends on every link of the group, prune its packet logs.

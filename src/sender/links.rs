@@ -7,10 +7,8 @@
 //! whether the mapping is in force, whether the last valid one is retained, or
 //! whether the sender falls open to legacy behavior with the ambiguity named.
 //!
-//! This type owns the one piece of state that decision needs: the last mapping
-//! actually applied. That is what distinguishes a startup degradation (nothing
-//! to retain, so collisions are excluded and reported) from a reload degradation
-//! (a live bond is already interface-pinned, so it is kept running).
+//! The fully applied mapping is the generation baseline. Working mapped startup
+//! sockets can also be retained, even before there is a committed generation.
 
 use anyhow::Result;
 use smallvec::SmallVec;
@@ -18,8 +16,9 @@ use tracing::{info, warn};
 
 use super::connections::{specs_from_effective_links, specs_from_ips};
 use crate::bind_map::{
-    BindMapDisposition, BindMapError, BindMapPaths, BindMapReport, BindMapStatus, MappedPool,
-    PairRead, ResolvePhase, SystemIfaces, ValidateCtx, check_generation, read_pair, resolve,
+    BindMapDisposition, BindMapError, BindMapPaths, BindMapReport, BindMapStatus,
+    DispositionRecord, MappedPool, PairRead, ResolvePhase, SystemIfaces, ValidateCtx,
+    check_generation, read_pair, resolve,
 };
 use crate::net::UplinkSpec;
 use crate::sender::read_weighted_ip_list;
@@ -99,11 +98,28 @@ pub struct LinkSource {
     ips_file: String,
     sidecar: Option<String>,
     last_valid: Option<MappedPool>,
+    partial_startup: bool,
     report: BindMapReport,
     /// Reload reads can finish out of order, so each is numbered and an older
     /// one is never adopted after a newer one.
     reads_started: u64,
     newest_adopted: u64,
+}
+
+pub(super) struct MapUpdate {
+    report: BindMapReport,
+    applied: Option<MappedPool>,
+}
+
+impl MapUpdate {
+    pub(super) fn is_candidate(&self) -> bool {
+        self.applied.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn generation(&self) -> Option<u64> {
+        self.applied.as_ref().map(|map| map.generation)
+    }
 }
 
 impl LinkSource {
@@ -113,6 +129,7 @@ impl LinkSource {
             ips_file: paths.ips_file.to_string(),
             sidecar: paths.bind_map.map(ToString::to_string),
             last_valid: None,
+            partial_startup: false,
             // A legacy run never resolves, so the default is what it reports for
             // its whole lifetime: absent, running legacy, nothing excluded.
             report: BindMapReport::default(),
@@ -132,13 +149,13 @@ impl LinkSource {
         &self.report
     }
 
-    /// What a degradation leaves running: a live bond keeps its last valid
-    /// mapped pool, a startup that never had one falls open to legacy.
-    fn retention(&self) -> BindMapDisposition {
+    fn mapped_retention(&self) -> Option<BindMapDisposition> {
         if self.last_valid.is_some() {
-            BindMapDisposition::RetainedLastValid
+            Some(BindMapDisposition::RetainedLastValid)
+        } else if self.partial_startup {
+            Some(BindMapDisposition::Mapped)
         } else {
-            BindMapDisposition::LegacyUniqueOnly
+            None
         }
     }
 
@@ -164,44 +181,124 @@ impl LinkSource {
     /// Adopt a finished reload read, or `None` when a newer one was already
     /// adopted: applying it then would put an older uplink set back. A newer
     /// read counts even when it failed (ADR-003 §4.3).
+    #[cfg(unix)]
+    pub(super) fn prepare_reload(
+        &mut self,
+        order: u64,
+        read: Result<PairRead, BindMapError>,
+    ) -> Option<(SmallVec<UplinkSpec, 4>, MapUpdate)> {
+        self.adopt_order(order).then(|| self.prepare(read, false))
+    }
+
+    fn adopt_order(&mut self, order: u64) -> bool {
+        if order <= self.newest_adopted {
+            return false;
+        }
+        self.newest_adopted = order;
+        true
+    }
+
+    #[cfg(unix)]
+    pub(super) fn adopted_order(&self) -> u64 {
+        self.newest_adopted
+    }
+
+    /// Adopt for callers that own synchronous application of the returned rows.
+    /// The live sender uses `prepare_reload` and commits after socket admission.
     pub fn adopt_reload(
         &mut self,
         order: u64,
         read: Result<PairRead, BindMapError>,
     ) -> Option<SmallVec<UplinkSpec, 4>> {
-        if order <= self.newest_adopted {
-            return None;
-        }
-        self.newest_adopted = order;
-        Some(self.adopt(read))
+        self.adopt_order(order).then(|| self.adopt(read))
     }
 
     /// The uplink set to start with.
     ///
     /// The `Err` arm is reserved for an unreadable `BIND_IPS_FILE`, matching the
     /// legacy contract: an empty start is not fatal, it waits for a `SIGHUP`.
-    pub async fn startup(&mut self) -> Result<SmallVec<UplinkSpec, 4>> {
+    pub(super) async fn prepare_startup(
+        &self,
+        return_retained_specs: bool,
+    ) -> Result<(SmallVec<UplinkSpec, 4>, Option<MapUpdate>)> {
         let Some((ips_file, sidecar, prior)) = self.read_args() else {
             let (ips, weights) = read_weighted_ip_list(&self.ips_file).await?;
-            return Ok(specs_from_ips(&ips, &weights));
+            return Ok((specs_from_ips(&ips, &weights), None));
         };
         let read = read_bind_map(ips_file, sidecar, prior).await;
-        Ok(self.adopt(read))
+        let (links, update) = self.prepare(read, return_retained_specs);
+        Ok((links, Some(update)))
     }
 
-    /// Turn a completed pair read into the uplink set, remembering the mapping
-    /// when it was valid.
+    /// Read and adopt the initial configuration for callers that own socket
+    /// application. The live sender uses deferred startup admission.
+    pub async fn startup(&mut self) -> Result<SmallVec<UplinkSpec, 4>> {
+        let (links, update) = self.prepare_startup(true).await?;
+        if let Some(update) = update {
+            self.commit(update);
+        }
+        Ok(links)
+    }
+
+    /// Adopt a read for callers that own application of the returned rows.
     pub fn adopt(&mut self, read: Result<PairRead, BindMapError>) -> SmallVec<UplinkSpec, 4> {
+        let (links, update) = self.prepare(read, true);
+        self.commit(update);
+        links
+    }
+
+    pub(super) fn commit(&mut self, update: MapUpdate) {
+        self.report = update.report;
+        if let Some(applied) = update.applied {
+            info!("bind-map active (mapped)");
+            self.last_valid = Some(applied);
+            self.partial_startup = false;
+        }
+    }
+
+    pub(super) fn finish_startup(&mut self, update: MapUpdate, requested: usize, opened: usize) {
+        if !update.is_candidate() || (opened != 0 && opened == requested) {
+            self.commit(update);
+        } else {
+            self.partial_startup = opened != 0;
+            self.admission_failed();
+        }
+    }
+
+    pub(super) fn admission_failed(&mut self) {
+        let disposition = self.mapped_retention().map_or_else(
+            || self.report.disposition.clone(),
+            |retention| DispositionRecord {
+                state: retention.as_str(),
+                collisions: Vec::new(),
+            },
+        );
+        self.report = BindMapReport::admission_failed(disposition);
+    }
+
+    fn prepare(
+        &self,
+        read: Result<PairRead, BindMapError>,
+        return_retained_specs: bool,
+    ) -> (SmallVec<UplinkSpec, 4>, MapUpdate) {
         let pair = match read {
             Ok(pair) => pair,
             Err(err) => {
                 warn!("bind-map read failed: {err}");
-                // The outer Err means BIND_IPS_FILE itself was unusable, so no
-                // resolution ran. Report the degradation anyway — leaving the
-                // previous status standing would tell a UI the map is still
-                // active while the sender is running on nothing new.
-                self.report = BindMapReport::degraded(err.reason(), self.retention());
-                return SmallVec::new();
+                let retention = self.mapped_retention();
+                let disposition = retention.unwrap_or(BindMapDisposition::LegacyUniqueOnly);
+                let mut report = BindMapReport::degraded(err.reason(), disposition);
+                // Only the live sender knows the previous pool is still installed.
+                if !return_retained_specs && retention.is_none() {
+                    report.disposition = self.report.disposition.clone();
+                }
+                return (
+                    SmallVec::new(),
+                    MapUpdate {
+                        report,
+                        applied: None,
+                    },
+                );
             }
         };
         // Judged against the mapping applied now, not the one current when the
@@ -209,13 +306,34 @@ impl LinkSource {
         let map = pair
             .map
             .and_then(|pool| check_generation(&pool, self.last_valid.as_ref()).map(|()| pool));
-        let phase = match self.last_valid.as_ref() {
-            Some(last_valid) => ResolvePhase::Reload { last_valid },
-            None => ResolvePhase::Startup,
-        };
-        let resolution = resolve(map, &pair.ips, phase);
-        self.report = BindMapReport::from(&resolution);
-        log_outcome(resolution.status, resolution.disposition);
+        if let Err(err) = &map
+            && let Some(disposition) = self.mapped_retention()
+        {
+            let reason = err.reason();
+            warn!("bind-map degraded: {} ({})", reason, disposition.as_str());
+            let retained = if return_retained_specs {
+                self.last_valid
+                    .as_ref()
+                    .map_or_else(SmallVec::new, |prior| {
+                        let retained =
+                            resolve(map, &pair.ips, ResolvePhase::Reload { last_valid: prior });
+                        specs_from_effective_links(&retained.links)
+                    })
+            } else {
+                SmallVec::new()
+            };
+            return (
+                retained,
+                MapUpdate {
+                    report: BindMapReport::degraded(reason, disposition),
+                    applied: None,
+                },
+            );
+        }
+        let resolution = resolve(map, &pair.ips, ResolvePhase::Startup);
+        if resolution.status != BindMapStatus::Active {
+            log_outcome(resolution.status, resolution.disposition);
+        }
         for group in &resolution.excluded {
             warn!(
                 "bind-map unusable: source IP {} is claimed by {} uplink(s); running line {} and \
@@ -227,11 +345,13 @@ impl LinkSource {
                 group.excluded_indices
             );
         }
-        let specs = specs_from_effective_links(&resolution.links);
-        if let Some(applied) = resolution.applied {
-            self.last_valid = Some(applied);
-        }
-        specs
+        (
+            specs_from_effective_links(&resolution.links),
+            MapUpdate {
+                report: BindMapReport::from(&resolution),
+                applied: resolution.applied,
+            },
+        )
     }
 }
 

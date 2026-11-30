@@ -54,6 +54,11 @@ pub struct LinkStats {
     /// (ADR-003). The sender never invents one, so an unmapped link has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_id: Option<String>,
+    /// The adapter this socket bound to, re-checked for `get_stats` (see
+    /// `docs/CONTROL_PROTOCOL.md`). Only the control snapshots fill it; absent
+    /// whenever the sender cannot prove the bind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_observation: Option<BindObservation>,
     /// Human-readable label (e.g., "host:port via ip")
     pub label: String,
     /// True if SRTLA registration completed (REG3 received)
@@ -251,6 +256,7 @@ impl Default for LinkStats {
             conn_id: 0,
             ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             iface: None,
+            bind_observation: None,
             link_id: None,
             label: String::new(),
             connected: false,
@@ -301,6 +307,10 @@ impl Default for LinkStats {
 pub struct StatsSnapshot {
     /// Current scheduling mode: "classic" or "enhanced"
     pub mode: String,
+    /// The process answering `get_stats`, because the control socket path is
+    /// reused across launches. Never set on pushes or the stats file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_pid: Option<u32>,
     /// Whether quality scoring is enabled (always false for classic mode)
     pub quality_enabled: bool,
 
@@ -344,9 +354,7 @@ pub struct StatsSnapshot {
     /// (`disposition`). Flattened so both appear at the top level of `get_stats`
     /// and of the telemetry document under their own names.
     ///
-    /// Composed by [`SharedStats::get`] from its own lock rather than rebuilt in
-    /// [`SharedStats::update`]: the snapshot is rebuilt on every ~1 s
-    /// housekeeping tick while this changes only on a reload.
+    /// Sampled with the rows it describes, not from a pending reload.
     #[serde(flatten)]
     pub bind_map: crate::bind_map::BindMapReport,
 }
@@ -355,6 +363,7 @@ impl Default for StatsSnapshot {
     fn default() -> Self {
         Self {
             mode: "enhanced".to_string(),
+            sender_pid: None,
             quality_enabled: true,
             active_links: 0,
             total_links: 0,
@@ -427,32 +436,63 @@ impl SessionBytes {
 /// Read by config handler when `stats` command is received.
 #[derive(Clone, Default)]
 pub struct SharedStats {
-    inner: Arc<RwLock<StatsSnapshot>>,
+    inner: Arc<RwLock<SampledStats>>,
     session_bytes: Arc<Mutex<SessionBytes>>,
-    /// The ADR-003 operating mode, on its OWN lock. `update` rebuilds the whole
-    /// snapshot every housekeeping tick while this changes only on a reload, so
-    /// keeping it here means a reload cannot be overwritten by the next tick and
-    /// a tick never has to know about the bind-map.
-    bind_map: Arc<RwLock<crate::bind_map::BindMapReport>>,
+}
+
+#[derive(Clone, Default)]
+struct SampledStats {
+    snapshot: StatsSnapshot,
+    #[cfg(target_os = "linux")]
+    observations: Vec<Option<crate::net::egress::ObservationSample>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BindObservation {
+    generation: String,
+    dev: String,
+    inode: String,
+    ifindex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    birth_map: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn observation_fields(
+    generation: u64,
+    (dev, inode): (u64, u64),
+    ifindex: u32,
+    birth_map: Option<u64>,
+) -> BindObservation {
+    BindObservation {
+        generation: generation.to_string(),
+        dev: dev.to_string(),
+        inode: inode.to_string(),
+        ifindex: ifindex.to_string(),
+        birth_map: birth_map.map(|map| map.to_string()),
+    }
 }
 
 impl SharedStats {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(StatsSnapshot::default())),
-            session_bytes: Arc::new(Mutex::new(SessionBytes::default())),
-            bind_map: Arc::new(RwLock::new(crate::bind_map::BindMapReport::default())),
-        }
+        Self::default()
     }
 
     /// Record the sender's current ADR-003 operating mode.
     ///
-    /// Called once at startup and once per reload — never from the housekeeping
-    /// tick, which is exactly why it has its own lock.
+    /// The running sender publishes the mode with its link rows instead.
     pub fn set_bind_map(&self, report: crate::bind_map::BindMapReport) {
-        if let Ok(mut guard) = self.bind_map.write() {
-            *guard = report;
+        if let Ok(mut guard) = self.inner.write() {
+            guard.snapshot.bind_map = report;
         }
+    }
+
+    /// Bank byte deltas for the entire live pool without updating the snapshot.
+    pub(crate) fn observe_session_bytes(&self, connections: &[SrtlaConnection]) -> u64 {
+        self.session_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(connections)
     }
 
     /// Update stats from current connection state.
@@ -469,14 +509,36 @@ impl SharedStats {
         link_cc: Option<&HashMap<u64, LinkCcSnapshot>>,
         identities: Option<&HashMap<u64, LinkIdentity>>,
     ) {
+        self.update_with_map(
+            connections,
+            config,
+            classification,
+            link_cc,
+            identities,
+            None,
+            #[cfg(target_os = "linux")]
+            HashMap::new(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_with_map(
+        &self,
+        connections: &[SrtlaConnection],
+        config: &ConfigSnapshot,
+        classification: Option<&ClassificationResult>,
+        link_cc: Option<&HashMap<u64, LinkCcSnapshot>>,
+        identities: Option<&HashMap<u64, LinkIdentity>>,
+        bind_map: Option<&crate::bind_map::BindMapReport>,
+        #[cfg(target_os = "linux")] mut observations: HashMap<
+            u64,
+            crate::net::egress::ObservationSample,
+        >,
+    ) {
         let current_time_ms = now_ms();
         let quality_enabled = config.quality_enabled && !config.mode.is_classic();
 
-        let session_bytes_sent = self
-            .session_bytes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .observe(connections);
+        let session_bytes_sent = self.observe_session_bytes(connections);
 
         let mut snapshot = StatsSnapshot {
             mode: format!("{}", config.mode),
@@ -562,6 +624,7 @@ impl SharedStats {
                 ip: conn.local_ip,
                 iface: identity.and_then(|i| i.iface.clone()),
                 link_id: identity.and_then(|i| i.link_id.clone()),
+                bind_observation: None,
                 label: conn.label.clone(),
                 connected: conn.connected,
                 timed_out,
@@ -614,22 +677,87 @@ impl SharedStats {
         }
 
         if let Ok(mut guard) = self.inner.write() {
-            *guard = snapshot;
+            snapshot.bind_map = bind_map.unwrap_or(&guard.snapshot.bind_map).clone();
+            *guard = SampledStats {
+                snapshot,
+                #[cfg(target_os = "linux")]
+                observations: connections
+                    .iter()
+                    .map(|conn| observations.remove(&conn.conn_id))
+                    .collect(),
+            };
         }
     }
 
-    /// Get current stats snapshot, with the ADR-003 operating mode composed in
-    /// from its own lock.
+    /// Get current stats snapshot.
     pub fn get(&self) -> StatsSnapshot {
-        let mut snapshot = self
+        self.inner
+            .read()
+            .map(|guard| guard.snapshot.clone())
+            .unwrap_or_default()
+    }
+
+    /// `get_stats`: each proof is re-checked against the live proc entry.
+    pub(crate) fn control_snapshot(&self) -> StatsSnapshot {
+        let mut snapshot = self.observed_snapshot(true);
+        snapshot.sender_pid = Some(std::process::id());
+        snapshot
+    }
+
+    /// `stats` pushes carry the sampled proof without a fresh check.
+    pub(crate) fn push_snapshot(&self) -> StatsSnapshot {
+        self.observed_snapshot(false)
+    }
+
+    fn observed_snapshot(&self, verify_current: bool) -> StatsSnapshot {
+        let sampled = self
             .inner
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
-        if let Ok(guard) = self.bind_map.read() {
-            snapshot.bind_map = guard.clone();
-        }
-        snapshot
+        #[cfg(not(target_os = "linux"))]
+        let _ = verify_current;
+        #[cfg(target_os = "linux")]
+        let sampled = {
+            let mut sampled = sampled;
+            for (link, observation) in sampled.snapshot.links.iter_mut().zip(&sampled.observations)
+            {
+                link.bind_observation = observation.as_ref().and_then(|sample| {
+                    let fields = |generation, key, index| {
+                        observation_fields(generation, key, index, sample.1)
+                    };
+                    if verify_current {
+                        sample.with_current(fields)
+                    } else {
+                        sample.with_hint(fields)
+                    }
+                });
+            }
+            sampled
+        };
+        sampled.snapshot
+    }
+
+    pub fn build_telemetry_file(&self) -> String {
+        let sampled = self
+            .inner
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let hints: Vec<_> = sampled
+            .observations
+            .iter()
+            .map(|sample| {
+                let sample = sample.as_ref()?;
+                sample.with_hint(|generation, key, index| {
+                    observation_fields(generation, key, index, sample.1)
+                })
+            })
+            .collect();
+        #[cfg(not(target_os = "linux"))]
+        let hints = [];
+        crate::telemetry_doc::build_file_with_hints(&sampled.snapshot, &hints)
     }
 
     /// Serialize to JSON.
@@ -722,6 +850,28 @@ mod tests {
     }
 
     #[test]
+    fn session_bytes_banks_final_deltas_before_removal_without_recounting_survivor() {
+        let stats = SharedStats::new();
+        let config = ConfigSnapshot::default();
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let mut connections = [
+            SrtlaConnection::new_registering(7, "survivor".into(), ip, 0),
+            SrtlaConnection::new_registering(9, "departing".into(), ip, 0),
+        ];
+        connections[0].queue_data_packet(&[0; 100], None, 0);
+        connections[1].queue_data_packet(&[0; 200], None, 0);
+        stats.update(&connections, &config, None, None, None);
+
+        connections[0].queue_data_packet(&[0; 30], None, 1);
+        connections[1].queue_data_packet(&[0; 70], None, 1);
+        stats.observe_session_bytes(&connections);
+
+        connections[0].queue_data_packet(&[0; 20], None, 2);
+        stats.update(&connections[..1], &config, None, None, None);
+        assert_eq!(stats.get().session_bytes_sent, 420);
+    }
+
+    #[test]
     fn session_bytes_counts_a_readded_link_from_zero() {
         // A re-added IP comes back as a NEW connection (fresh conn_id, counter at
         // 0). Its bytes must accrue on top of the banked total, never replace it.
@@ -764,5 +914,29 @@ mod tests {
         };
         stats.update(&[], &config, None, None, None);
         assert_eq!(stats.get().session_bytes_sent, 0);
+    }
+}
+
+#[cfg(test)]
+mod bind_observation_tests {
+    use super::SharedStats;
+
+    #[test]
+    fn only_get_stats_names_the_answering_process() {
+        let stats = SharedStats::new();
+        let control = serde_json::to_value(stats.control_snapshot()).unwrap();
+        assert_eq!(control["sender_pid"], u64::from(std::process::id()));
+        assert!(
+            serde_json::to_value(stats.push_snapshot())
+                .unwrap()
+                .get("sender_pid")
+                .is_none()
+        );
+        assert!(
+            serde_json::to_value(stats.get())
+                .unwrap()
+                .get("sender_pid")
+                .is_none()
+        );
     }
 }

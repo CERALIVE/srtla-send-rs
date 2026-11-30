@@ -23,6 +23,8 @@ target/
 # ...except the harness's own C source, which is a real tracked file that
 # the network-sim crate embeds via include_str! and compiles on demand.
 !crates/network-sim/src/adaptive_srt_send.c
+# ...and the reload-DNS test resolver, compiled by tests/reload_dns/fixture.rs.
+!tests/fixtures/reload_dns.c
 bond-bunny-main/
 moblin/
 /.claude

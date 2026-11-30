@@ -4,11 +4,9 @@
 //! force, what is actually running, and which same-IP group had to be broken up
 //! — in a shape a UI can render without inferring anything from log text.
 //!
-//! Nothing here re-derives state. Every value is read straight off the
-//! [`BindMapStatus`] / [`BindMapDisposition`] / [`CollisionGroup`] tokens, so a
-//! UI and a log line can never disagree about what the sender is doing. The
-//! resolver's own [`Resolution`] funnels through [`BindMapReport::new`] rather
-//! than re-deriving anything of its own.
+//! Input decisions use the frozen [`BindMapStatus`] / [`BindMapDisposition`] /
+//! [`CollisionGroup`] tokens. Runtime admission can instead degrade the
+//! status without classifying a valid input as a read failure.
 
 use serde::Serialize;
 
@@ -20,7 +18,7 @@ use super::status::{BindMapDisposition, BindMapStatus, CollisionGroup, DegradedR
 pub struct BindMapStatusRecord {
     /// `active` | `absent` | `degraded`.
     pub state: &'static str,
-    /// One of the seven degraded reasons; absent unless `state` is `degraded`.
+    /// One of the seven input rejection reasons, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
 }
@@ -109,6 +107,18 @@ impl BindMapReport {
     #[must_use]
     pub fn degraded(reason: DegradedReason, disposition: BindMapDisposition) -> Self {
         Self::new(BindMapStatus::Degraded(reason), disposition, &[])
+    }
+
+    /// Socket admission failed after validating the pair; the sender logs the
+    /// runtime error rather than projecting it as an input rejection reason.
+    pub(crate) fn admission_failed(disposition: DispositionRecord) -> Self {
+        Self {
+            bind_map_status: BindMapStatusRecord {
+                state: "degraded",
+                reason: None,
+            },
+            disposition,
+        }
     }
 }
 

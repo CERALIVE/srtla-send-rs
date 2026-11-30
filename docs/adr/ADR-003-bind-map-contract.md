@@ -223,7 +223,8 @@ when all of the following hold:
 
 That combination is a writer-contract violation: the mapping changed without the counter
 moving, so the reader cannot order the two versions and refuses to guess. If all three
-match, the read is a **no-op** — the current pool stays, and that is not an error.
+match, there is no generation change or error. The accepted pair can still reconcile
+missing live sockets, for example after a receiver move removed a family.
 
 `generation == 0` is malformed. Reserving `0` gives writers an "unset" sentinel that can
 never be mistaken for a real generation.
@@ -294,8 +295,9 @@ an unbounded wait would hold the stream hostage to a writer bug.
 Added 2026-11-27. Each `SIGHUP` reads the pair on its own task, so two reads can overlap
 and finish in either order.
 
-- Reads are numbered in the order they start. A read that finishes after a newer read
-  was adopted is dropped: it changes neither the pool nor the report.
+- Reads are numbered in the order they start. Adoption by the sender loop, not task
+  readiness, fences older reads and their pending socket work. An older result
+  received at that boundary after a newer one changes neither the pool nor the report.
 - A newer read counts even when it fails. It is adopted as a failure (the running links
   stay, §6), and an older usable read that finishes after it is still dropped, because
   it describes files the writer has since replaced.
@@ -379,6 +381,12 @@ not which links run; it is that the ambiguity is **named** instead of silently s
 That is the point: an operator with two modems and one visible link gets told why. No row
 is ever bound to a guessed interface.
 
+A coherent startup pair opens each usable mapped socket, even if another cannot
+open. An empty pool still waits for `SIGHUP`. An incomplete startup does not set
+the generation baseline. If it opened mapped sockets, a later rejected read
+keeps those sockets as-is rather than falling back to legacy. With no mapped
+sockets or committed map, duplicate-safe fallback still applies.
+
 ### 6.2 RELOAD — a valid map was applied, and the new read is degraded
 
 The sender **rejects the reload and retains the last valid mapped pool**, marked
@@ -387,8 +395,31 @@ degraded, until a coherent pair arrives.
 Retention applies to **every** degraded reload, including one where the new IP list
 happens to have no duplicates. Falling back to legacy in that case would silently drop
 per-interface egress pinning from every link of a live, working bond — a worse outcome
-than continuing on the last known-good mapping. A degraded reload changes nothing about
-the running bond except its reported status.
+than continuing on the last known-good mapping. A rejected read changes only the
+report and ordering fence. It does not replay configured rows, even if a receiver
+move already dropped a family from the running bond.
+
+A coherent, nonempty replacement becomes the generation baseline only after all
+required new sockets can open. The sender stages those sockets without changing
+the live pool. If a socket cannot open or lacks a receiver address, the sender
+drops the staged sockets and leaves the old sockets, registration and weights
+alone. When comparing a corrected pair, neither a failed replacement nor a
+partial startup is a committed generation.
+
+If a coherent reload would remove every usable registered uplink, the sender
+keeps the incumbent pool forwarding until a wanted staged socket registers on
+the current group. A wanted usable registered survivor needs no confirmation.
+The bounded check sends ordinary REG2 with the existing group and requires a
+valid REG3 on that staged socket. A reply from the dialed endpoint is enough.
+A reply from a different address or port needs a fresh, exact echo of one
+standard keepalive sent to the dialed endpoint on that socket. The C relay
+looks up the registered source tuple before echoing the unchanged payload.
+The extra check shares the original deadline; no echo means no switch. It
+changes neither normal uplink reception nor receiver routing. A newer adopted read, receiver
+change, shutdown or deadline invalidates the attempt. Failed confirmation
+keeps the old generation and reports runtime degradation. A fresh `SIGHUP`
+can try the same pair again; there is no automatic retry. Registration does
+not confirm sustained media delivery or physical adapter identity.
 
 ### 6.3 ABSENT — `--bind-map` was not supplied
 
@@ -404,11 +435,13 @@ sender's *actual* operating mode from typed data instead of inferring it.
 
 | Value | Meaning |
 |---|---|
-| `active` | A coherent, valid pair is applied. |
+| `active` | A coherent, valid pair was fully applied. |
 | `absent` | `--bind-map` was not supplied. |
-| `degraded(reason)` | The map is configured but not in force. |
+| `degraded` | The latest configured map was not fully applied. The disposition describes what is running. |
 
-**Degraded reason** — exactly seven values:
+**Optional degraded reason**: exactly seven input rejection values. If runtime
+admission fails after validation, the sender omits `reason` and logs the actual
+failure instead of classifying the pair as invalid.
 
 | Value | Cause |
 |---|---|
@@ -428,9 +461,9 @@ of spawn by `capabilities.bind_map: false` (§7), never by a status field.
 
 | Value | Meaning |
 |---|---|
-| `mapped` | The map is in force. |
-| `retained_last_valid` | A degraded reload was rejected; the last valid mapped pool is still running. |
-| `legacy_unique_only` | Legacy behavior; no collision groups were present. |
+| `mapped` | Mapped sockets are in force. With `degraded`, these are working startup rows from a pair that was only partly applied. |
+| `retained_last_valid` | A reload was rejected; the existing live pool from a previously fully applied map was kept as-is. |
+| `legacy_unique_only` | Legacy behavior with no collision exclusions, or no mapped sockets could be started. |
 | `startup_collision_excluded` | Degraded at startup with at least one collision group; representatives run, the rest are excluded and reported. |
 
 `startup_collision_excluded` carries the affected groups: the colliding IP, the effective

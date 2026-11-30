@@ -18,6 +18,8 @@
 //! what keeps the legacy `SourceIpBinder` path byte-identical.
 
 use std::io;
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::bind_map::IfaceName;
 
@@ -127,7 +129,7 @@ pub enum EgressPoll {
 ///
 /// Owns exactly two facts: which interface this link egresses through (if any),
 /// and whether the socket currently bound to it is still trustworthy.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EgressLifecycle {
     iface: Option<IfaceName>,
     state: LinkState,
@@ -135,6 +137,100 @@ pub struct EgressLifecycle {
     /// successful resolution, or while removed.
     bound_ifindex: Option<u32>,
     rebind_requested: bool,
+    #[cfg(target_os = "linux")]
+    observation: Option<InstalledObservation>,
+    #[cfg(target_os = "linux")]
+    birth_map: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+type ProcKey = (u64, u64);
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct ObservedBind {
+    generation: u64,
+    key: ProcKey,
+    ifindex: u32,
+    iface: IfaceName,
+    retired: Mutex<bool>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct InstalledObservation(Arc<ObservedBind>);
+
+#[cfg(target_os = "linux")]
+impl Drop for InstalledObservation {
+    fn drop(&mut self) {
+        *self
+            .0
+            .retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct ObservationSample(Weak<ObservedBind>, pub(crate) Option<u64>);
+
+#[cfg(target_os = "linux")]
+impl ObservationSample {
+    #[cfg(test)]
+    pub(crate) fn confirm(&self, generation: u64, key: ProcKey) -> bool {
+        self.0.upgrade().is_some_and(|state| {
+            state.generation == generation
+                && state.key == key
+                && state.retired.lock().is_ok_and(|retired| !*retired)
+        })
+    }
+
+    pub(crate) fn with_current<T>(&self, emit: impl FnOnce(u64, ProcKey, u32) -> T) -> Option<T> {
+        let bind = self.0.upgrade()?;
+        if read_proc_key(&bind.iface) != Some(bind.key) {
+            return None;
+        }
+        let retired = bind.retired.lock().ok()?;
+        (!*retired).then(|| emit(bind.generation, bind.key, bind.ifindex))
+    }
+
+    pub(crate) fn with_hint<T>(&self, emit: impl FnOnce(u64, ProcKey, u32) -> T) -> Option<T> {
+        let bind = self.0.upgrade()?;
+        let retired = bind.retired.lock().ok()?;
+        (!*retired).then(|| emit(bind.generation, bind.key, bind.ifindex))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_key(iface: &IfaceName) -> Option<ProcKey> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    let path = Path::new("/proc/thread-self/net/dev_snmp6").join(iface.as_str());
+    match std::fs::metadata(path) {
+        Ok(metadata) => Some((metadata.dev(), metadata.ino())),
+        Err(error) => {
+            tracing::trace!(%error, "bind observation unavailable");
+            None
+        }
+    }
+}
+
+// Manual so a copy never carries the proof of a socket it does not own.
+impl Clone for EgressLifecycle {
+    fn clone(&self) -> Self {
+        Self {
+            iface: self.iface.clone(),
+            state: self.state,
+            bound_ifindex: self.bound_ifindex,
+            rebind_requested: self.rebind_requested,
+            #[cfg(target_os = "linux")]
+            observation: None,
+            #[cfg(target_os = "linux")]
+            birth_map: None,
+        }
+    }
 }
 
 impl Default for EgressLifecycle {
@@ -152,6 +248,10 @@ impl EgressLifecycle {
             state: LinkState::Active,
             bound_ifindex: None,
             rebind_requested: false,
+            #[cfg(target_os = "linux")]
+            observation: None,
+            #[cfg(target_os = "linux")]
+            birth_map: None,
         }
     }
 
@@ -196,6 +296,49 @@ impl EgressLifecycle {
         self.rebind_requested
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn proc_key(&self) -> Option<ProcKey> {
+        self.iface.as_ref().and_then(read_proc_key)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_observation(&mut self, generation: u64, key: ProcKey) {
+        // `bound_ifindex` was resolved before the bind: a replug in between leaves
+        // a number that no longer names the interface, which a consumer rejects.
+        self.observation = self
+            .iface
+            .as_ref()
+            .zip(self.bound_ifindex)
+            .map(|(iface, ifindex)| {
+                InstalledObservation(Arc::new(ObservedBind {
+                    generation,
+                    key,
+                    ifindex,
+                    iface: iface.clone(),
+                    retired: Mutex::new(false),
+                }))
+            });
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observation_sample(&self) -> Option<ObservationSample> {
+        self.observation
+            .as_ref()
+            .map(|installed| ObservationSample(Arc::downgrade(&installed.0), self.birth_map))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_birth_map(&mut self, generation: u64) {
+        self.birth_map = Some(generation);
+    }
+
+    fn retire_observation(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.observation = None;
+        }
+    }
+
     /// Re-resolve the interface by name. **Call this before every socket
     /// creation** — that is what keeps a replugged device from inheriting the
     /// previous ifindex.
@@ -206,6 +349,7 @@ impl EgressLifecycle {
         &mut self,
         resolver: &dyn IfaceResolver,
     ) -> Result<Option<u32>, EgressFault> {
+        self.retire_observation();
         let Some(iface) = self.iface.as_ref() else {
             self.state = LinkState::Active;
             self.rebind_requested = false;
@@ -238,6 +382,7 @@ impl EgressLifecycle {
         match resolver.ifindex(iface.as_str()) {
             Some(index) => match self.bound_ifindex {
                 Some(bound) if bound != index => {
+                    self.retire_observation();
                     self.state = LinkState::Active;
                     self.rebind_requested = true;
                     EgressPoll::Reenumerated {
@@ -251,6 +396,7 @@ impl EgressLifecycle {
                 }
             },
             None => {
+                self.retire_observation();
                 self.state = LinkState::Removed;
                 self.bound_ifindex = None;
                 self.rebind_requested = false;
@@ -266,6 +412,7 @@ impl EgressLifecycle {
         // carry no ifindex meaning for it — leave the legacy path untouched.
         self.iface.as_ref()?;
         let fault = classify_egress_fault(err)?;
+        self.retire_observation();
         match fault {
             EgressFault::InterfaceGone => {
                 self.state = LinkState::Removed;
@@ -283,6 +430,7 @@ impl EgressLifecycle {
     pub fn adopt(&mut self, iface: Option<IfaceName>) -> bool {
         let changed = self.iface != iface;
         if changed {
+            self.retire_observation();
             self.iface = iface;
             self.bound_ifindex = None;
             self.rebind_requested = false;
@@ -332,6 +480,66 @@ mod tests {
 
     fn wwan0() -> IfaceName {
         IfaceName::parse("wwan0").expect("fixture name")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_changed_proc_entry_is_withheld_from_a_fresh_reply_only() {
+        let lo = IfaceName::parse("lo").unwrap();
+        let (dev, inode) = read_proc_key(&lo).expect("loopback proc entry");
+        let mut egress = EgressLifecycle::for_iface(lo);
+        egress
+            .resolve_for_bind(&ScriptedResolver::with("lo", 1))
+            .unwrap();
+        egress.install_observation(5, (dev, inode));
+        let sample = egress.observation_sample().unwrap();
+        assert!(sample.with_current(|_, _, _| ()).is_some());
+
+        // An adapter replaced under the same name answers with another entry.
+        egress.install_observation(6, (dev, inode + 1));
+        let sample = egress.observation_sample().unwrap();
+        assert!(sample.with_current(|_, _, _| ()).is_none());
+        assert!(sample.with_hint(|_, _, _| ()).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_socket_retirement_path_revokes_the_bind_observation() {
+        type Retire = fn(&mut EgressLifecycle, &mut ScriptedResolver);
+        let paths: [(&str, Retire); 5] = [
+            ("next bind", |egress, resolver| {
+                let _ = egress.resolve_for_bind(resolver);
+            }),
+            ("re-enumerated", |egress, resolver| {
+                resolver.set("wwan0", Some(12));
+                egress.poll(resolver);
+            }),
+            ("removed", |egress, resolver| {
+                resolver.set("wwan0", None);
+                egress.poll(resolver);
+            }),
+            ("send fault", |egress, _| {
+                egress.note_send_error(&io::Error::from_raw_os_error(libc::ENODEV));
+            }),
+            ("moved", |egress, _| {
+                egress.adopt(Some(IfaceName::parse("wwan1").unwrap()));
+            }),
+        ];
+        for (path, retire) in paths {
+            let mut resolver = ScriptedResolver::with("wwan0", 7);
+            let mut egress = EgressLifecycle::for_iface(wwan0());
+            assert_eq!(egress.resolve_for_bind(&resolver), Ok(Some(7)));
+            egress.install_observation(5, (1, 2));
+            let sample = egress.observation_sample().unwrap();
+            assert!(sample.confirm(5, (1, 2)), "{path}: fresh proof");
+            assert_eq!(sample.with_hint(|_, _, index| index), Some(7), "{path}");
+            assert!(
+                egress.clone().observation_sample().is_none(),
+                "{path}: clone"
+            );
+            retire(&mut egress, &mut resolver);
+            assert!(!sample.confirm(5, (1, 2)), "{path}: survived retirement");
+        }
     }
 
     #[test]

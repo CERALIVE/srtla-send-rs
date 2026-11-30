@@ -196,11 +196,40 @@ impl SrtlaRegistrationManager {
     /// must be able to complete a fresh handshake. Only the broadcast in
     /// [`Self::reg_driver_pending_sends`] skips established links.
     pub fn build_reg2(&mut self, conn_id: u64) -> [u8; SRTLA_TYPE_REG2_LEN] {
-        let pkt = RegPacket::reg2(&self.srtla_id);
+        let pkt = self.current_group_reg2();
         debug!("queueing REG2 for uplink {:x}", conn_id);
         info!("REG2 → uplink {:x} ({} bytes)", conn_id, pkt.len());
         self.arm_reg3_grant(conn_id);
         pkt
+    }
+
+    /// Build a join request without mutating the live registration grants.
+    pub fn current_group_reg2(&self) -> [u8; SRTLA_TYPE_REG2_LEN] {
+        RegPacket::reg2(&self.srtla_id)
+    }
+
+    /// Finish a newly staged socket's join. The I/O owner has verified the
+    /// exact socket, endpoint, deadline and successful send before calling.
+    pub fn complete_staged_join(
+        &mut self,
+        conn: &mut SrtlaConnection,
+        request: &[u8; SRTLA_TYPE_REG2_LEN],
+        response: &[u8],
+        now: u64,
+    ) -> bool {
+        if conn.connected || *request != self.current_group_reg2() || !RegPacket::is_reg3(response)
+        {
+            return false;
+        }
+        self.arm_reg3_grant(conn.conn_id);
+        if !matches!(
+            self.process_registration_packet(conn.conn_id, response, now),
+            Some(RegistrationEvent::Reg3)
+        ) {
+            return false;
+        }
+        conn.on_registered(now);
+        true
     }
 
     pub fn process_registration_packet(
@@ -277,7 +306,7 @@ impl SrtlaRegistrationManager {
 
         // If flagged by REG2 reception, broadcast REG2 once to all uplinks
         if self.broadcast_reg2_pending {
-            let pkt = RegPacket::reg2(&self.srtla_id);
+            let pkt = self.current_group_reg2();
             info!(
                 "broadcast REG2 to {} uplinks ({} bytes)",
                 connections.len(),
