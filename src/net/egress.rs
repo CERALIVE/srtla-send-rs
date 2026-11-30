@@ -107,9 +107,9 @@ pub fn classify_egress_fault(_err: &io::Error) -> Option<EgressFault> {
 pub enum LinkState {
     /// The interface resolves (or the link is unmapped and needs none).
     Active,
-    /// The named interface is gone. No socket is bound for this link until a
-    /// reload names an interface that exists — reconnecting on a name the
-    /// kernel does not know would just burn the backoff.
+    /// The named interface is gone. No socket is bound for this link until the
+    /// name resolves again or a reload names one that exists — reconnecting on
+    /// a name the kernel does not know would just burn the backoff.
     Removed,
 }
 
@@ -365,7 +365,7 @@ impl EgressLifecycle {
             None => {
                 self.state = LinkState::Removed;
                 self.bound_ifindex = None;
-                // Nothing to rebind to; a reload, not a retry, is the way out.
+                // Nothing to rebind to; its return or a reload, not a retry, is the way out.
                 self.rebind_requested = false;
                 Err(EgressFault::InterfaceGone)
             }
@@ -374,7 +374,7 @@ impl EgressLifecycle {
 
     /// Re-resolve without binding, to catch a replug the send path has not hit
     /// yet. A changed ifindex requests a rebind; a vanished interface removes
-    /// the link.
+    /// the link, and its return requests a rebind.
     pub fn poll(&mut self, resolver: &dyn IfaceResolver) -> EgressPoll {
         let Some(iface) = self.iface.as_ref() else {
             return EgressPoll::Unchanged;
@@ -390,8 +390,11 @@ impl EgressLifecycle {
                         to: index,
                     }
                 }
-                _ => {
+                bound => {
                     self.state = LinkState::Active;
+                    // No bound index: the interface was seen missing, so the
+                    // socket in hand still names the departed one.
+                    self.rebind_requested |= bound.is_none();
                     EgressPoll::Unchanged
                 }
             },
@@ -586,9 +589,9 @@ mod tests {
         // When: the tick re-resolves.
         assert_eq!(egress.poll(&resolver), EgressPoll::Removed);
 
-        // Then: there is nothing to rebind to, so the link waits for a reload
-        // rather than burning the reconnect backoff on a name the kernel does
-        // not know.
+        // Then: there is nothing to rebind to, so the link waits for the
+        // interface or a reload rather than burning the reconnect backoff on a
+        // name the kernel does not know.
         assert!(egress.is_removed());
         assert!(!egress.needs_rebind());
     }
@@ -657,6 +660,34 @@ mod tests {
         // Then: the binding did not change, but the link is eligible again.
         assert!(!changed);
         assert!(!egress.is_removed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interface_that_returns_is_rebound_however_it_was_seen_missing() {
+        for route in ["tick", "send fault", "tick then same-name reload"] {
+            // Given: a bound link whose interface was seen missing.
+            let mut resolver = ScriptedResolver::with("wwan0", 7);
+            let mut egress = EgressLifecycle::for_iface(wwan0());
+            assert_eq!(egress.resolve_for_bind(&resolver), Ok(Some(7)));
+            if route == "send fault" {
+                egress.note_send_error(&io::Error::from_raw_os_error(libc::ENODEV));
+            } else {
+                resolver.set("wwan0", None);
+                assert_eq!(egress.poll(&resolver), EgressPoll::Removed);
+            }
+
+            // When: the interface is there again, even under its old index.
+            resolver.set("wwan0", Some(7));
+            if route == "tick then same-name reload" {
+                assert!(!egress.adopt(Some(wwan0())));
+            }
+            assert_eq!(egress.poll(&resolver), EgressPoll::Unchanged, "{route}");
+
+            // Then: the socket in hand is not trusted again.
+            assert!(egress.needs_rebind(), "{route}");
+            assert!(!egress.is_removed(), "{route}");
+        }
     }
 
     #[test]

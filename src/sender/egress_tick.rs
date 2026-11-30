@@ -52,8 +52,7 @@ pub async fn handle_egress(
             conn.label
         ),
         EgressPoll::Removed => warn!(
-            "{}: egress interface is gone; link removed, awaiting a reload that names an \
-             interface that exists",
+            "{}: egress interface is gone; link removed until it returns or a reload names another",
             conn.label
         ),
     }
@@ -61,7 +60,7 @@ pub async fn handle_egress(
     report_route_transition(&conn.label, route_before, io.route_health);
 
     // A removed link has no interface to bind to, so reconnecting it would only
-    // burn the backoff. It waits for a reload, not a retry.
+    // burn the backoff. It waits for the interface or a reload, not a retry.
     if io.egress.is_removed() {
         return TickFlow::Skip;
     }

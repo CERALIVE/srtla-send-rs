@@ -100,6 +100,7 @@ impl ReloadDns {
 #[cfg(test)]
 mod tests {
     use std::future::ready;
+    use std::net::IpAddr;
     use std::time::Duration;
 
     use srtla_core::registration::SrtlaRegistrationManager;
@@ -110,6 +111,27 @@ mod tests {
     use crate::sender::connections::{
         ReloadPool, apply_reload, create_connections_from_links, stage_best_effort, stage_reload,
     };
+
+    const SECOND: [u8; 4] = [127, 0, 0, 2];
+    // macOS answers only on 127.0.0.1, so the second IPv4 identity binds there.
+    const SECOND_WIRE: [u8; 4] = if cfg!(target_os = "macos") {
+        [127, 0, 0, 1]
+    } else {
+        SECOND
+    };
+
+    struct LoopbackBinder;
+
+    impl UplinkBinder for LoopbackBinder {
+        fn bind(&self, sock: &socket2::Socket, ip: IpAddr) -> anyhow::Result<()> {
+            let wire = if ip == IpAddr::from(SECOND) {
+                IpAddr::from(SECOND_WIRE)
+            } else {
+                ip
+            };
+            SourceIpBinder.bind(sock, wire)
+        }
+    }
 
     #[tokio::test]
     async fn a_lookup_dials_only_if_its_receiver_pins_and_epoch_are_still_current() {
@@ -125,9 +147,9 @@ mod tests {
             let safe_remote = safe.local_addr().unwrap();
             let mut v4 = UplinkSpec::unmapped("127.0.0.1".parse().unwrap());
             let v6 = UplinkSpec::unmapped("::1".parse().unwrap());
-            let extra = UplinkSpec::unmapped("127.0.0.2".parse().unwrap());
+            let extra = UplinkSpec::unmapped(IpAddr::from(SECOND));
             let pinned = ("127.0.0.1", port);
-            let binder: Arc<dyn UplinkBinder> = Arc::new(SourceIpBinder);
+            let binder: Arc<dyn UplinkBinder> = Arc::new(LoopbackBinder);
             let mut conn_io = ConnIoMap::new();
             let mut connections = create_connections_from_links(
                 std::slice::from_ref(&v4),
@@ -228,7 +250,7 @@ mod tests {
                             .await
                             .unwrap()
                             .unwrap();
-                    assert_eq!(from.ip(), "127.0.0.2".parse::<std::net::IpAddr>().unwrap());
+                    assert_eq!(from.ip(), IpAddr::from(SECOND_WIRE));
                     assert_eq!(&buf[..n], b"safe uplink");
                     // Every send above completed before `safe` received; a
                     // stray to either peer is already queued if it exists.

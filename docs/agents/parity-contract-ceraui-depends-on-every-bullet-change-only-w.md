@@ -102,8 +102,10 @@
   socket key recreates the socket and the registration rather than carrying
   interface-scoped state across (`src/sender/connections.rs`).
 - **The interface is re-resolved by name every housekeeping tick.** A changed ifindex
-  forces a rebind; a vanished interface puts the link in a `removed` state that waits
-  for a reload; an `ENODEV` send does the same from the data path. Per-interface
+  forces a rebind; a vanished interface puts the link in a `removed` state; an
+  `ENODEV` send does the same from the data path. When the name resolves again the
+  link rebinds without waiting for a reload (decided 2026-11-30: the old socket still
+  names the departed interface and carried nothing). Per-interface
   default-route presence is observed read-only from `/proc/net/route` and reported on
   its own axis (a lost route is a `WARN`, a regained one an `INFO`; `Unknown` crossings
   are silent). No policy routing is ever installed. `src/net/egress.rs`,
