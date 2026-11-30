@@ -102,6 +102,8 @@ struct ConnRecord {
     iface: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     link_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bind_observation: Option<crate::stats::BindObservation>,
 }
 
 impl From<&TelemetryConn> for ConnRecord {
@@ -119,6 +121,7 @@ impl From<&TelemetryConn> for ConnRecord {
             bytes_sent_total: c.bytes_sent_total,
             iface: c.iface.clone(),
             link_id: c.link_id.clone(),
+            bind_observation: None,
         }
     }
 }
@@ -160,7 +163,15 @@ pub struct TelemetryInputs<'a> {
 /// lives, so the mandated unit transform has one testable home.
 #[must_use]
 pub fn build_telemetry_json(last_updated_ms: u64, inputs: &TelemetryInputs<'_>) -> String {
-    let doc = TelemetryDoc {
+    build_json_with_hints(last_updated_ms, inputs, &[])
+}
+
+fn build_json_with_hints(
+    last_updated_ms: u64,
+    inputs: &TelemetryInputs<'_>,
+    hints: &[Option<crate::stats::BindObservation>],
+) -> String {
+    let mut doc = TelemetryDoc {
         schema_version: TELEMETRY_SCHEMA_VERSION,
         last_updated_ms,
         connections: inputs.conns.iter().map(ConnRecord::from).collect(),
@@ -168,9 +179,27 @@ pub fn build_telemetry_json(last_updated_ms: u64, inputs: &TelemetryInputs<'_>) 
         bind_map_status: inputs.bind_map.map(|r| &r.bind_map_status),
         disposition: inputs.bind_map.map(|r| &r.disposition),
     };
+    for (record, hint) in doc.connections.iter_mut().zip(hints) {
+        record.bind_observation = hint.clone();
+    }
     // The doc is plain scalars / strings, so serialization cannot fail; fall back
     // to an empty object defensively rather than panicking on the hot path.
     serde_json::to_string(&doc).unwrap_or_else(|_| "{}".to_string())
+}
+
+pub(crate) fn build_file_with_hints(
+    stats: &StatsSnapshot,
+    hints: &[Option<crate::stats::BindObservation>],
+) -> String {
+    build_json_with_hints(
+        wall_clock_ms(),
+        &TelemetryInputs {
+            conns: &conns_from_stats(stats),
+            session_bytes_sent: Some(stats.session_bytes_sent),
+            bind_map: Some(&stats.bind_map),
+        },
+        hints,
+    )
 }
 
 /// Serialize a whole [`StatsSnapshot`] into the publishable telemetry document.
@@ -433,6 +462,39 @@ mod tests {
         assert!(!doc.contains("null"), "got {doc}");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bind_observation_follows_link_id_and_an_absent_one_leaves_no_key() {
+        let mapped = || TelemetryConn {
+            iface: Some("wwan1".to_string()),
+            link_id: Some("modem-b".to_string()),
+            ..sample_conn()
+        };
+        let conns = [mapped(), mapped()];
+        let hints = [
+            Some(crate::stats::observation_fields(3, (22, 4026), 7, Some(2))),
+            None,
+        ];
+        let doc = build_json_with_hints(
+            0,
+            &TelemetryInputs {
+                conns: &conns,
+                session_bytes_sent: None,
+                bind_map: None,
+            },
+            &hints,
+        );
+        assert!(
+            doc.contains(concat!(
+                r#""link_id":"modem-b","bind_observation":"#,
+                r#"{"generation":"3","dev":"22","inode":"4026","ifindex":"7","birth_map":"2"}}"#
+            )),
+            "got {doc}"
+        );
+        assert_eq!(doc.matches("bind_observation").count(), 1, "got {doc}");
+        assert!(!doc.contains("null"), "got {doc}");
+    }
+
     #[test]
     fn a_mapped_link_echoes_the_writer_assigned_identity() {
         // Given: a link the sidecar named. The id is the WRITER's; the sender
@@ -683,7 +745,7 @@ mod tests {
     #[test]
     fn an_unmapped_run_reports_the_absent_mode_and_no_per_link_identity() {
         // Given: a live snapshot from a run with no `--bind-map`, which is what
-        // `SharedStats::get` composes when nothing ever called `set_bind_map`.
+        // `SharedStats::get` returns when no bind map has been supplied.
         let snap = StatsSnapshot {
             links: vec![link(10, true, 100)],
             ..Default::default()

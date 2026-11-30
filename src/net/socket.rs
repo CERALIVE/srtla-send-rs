@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
-#[cfg(any(test, feature = "test-internals"))]
+#[cfg(any(unix, test, feature = "test-internals"))]
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -213,25 +213,60 @@ pub struct DnsResolver;
 impl ReceiverResolver for DnsResolver {
     fn resolve(&self, host: String, port: u16) -> ResolveFuture {
         Box::pin(async move {
-            match tokio::time::timeout(RESOLVE_TIMEOUT, resolve_remote_all(&host, port)).await {
-                Ok(Ok(addrs)) if !addrs.is_empty() => Some(addrs),
-                Ok(Ok(_)) => {
-                    debug!("receiver lookup of {host} returned no addresses; staying put");
-                    None
-                }
-                Ok(Err(e)) => {
-                    debug!("receiver lookup of {host} failed ({e}); staying put");
-                    None
-                }
-                Err(_) => {
-                    warn!(
-                        "receiver lookup of {host} timed out after {:?}; staying put",
-                        RESOLVE_TIMEOUT
-                    );
-                    None
-                }
-            }
+            let result = tokio::time::timeout(RESOLVE_TIMEOUT, resolve_remote_all(&host, port))
+                .await
+                .ok();
+            report_lookup(&host, result)
         })
+    }
+}
+
+#[cfg(unix)]
+impl DnsResolver {
+    pub(crate) async fn resolve_reload(
+        host: String,
+        port: u16,
+        slot: Arc<tokio::sync::Semaphore>,
+    ) -> Option<ResolvedAddrs> {
+        let lookup = async {
+            let permit = slot.acquire_owned().await.context("reload lookup slot")?;
+            let host = host.clone();
+            // lookup_host's blocking job can outlive its waiter. Hold the slot
+            // until the lookup itself returns, even after timeout/supersession.
+            tokio::spawn(async move {
+                let _permit = permit;
+                resolve_remote_all(&host, port).await
+            })
+            .await
+            .context("reload lookup task")?
+        };
+        let result = tokio::select! {
+            biased;
+            () = tokio::time::sleep(RESOLVE_TIMEOUT) => None,
+            result = lookup => Some(result),
+        };
+        report_lookup(&host, result)
+    }
+}
+
+fn report_lookup(host: &str, result: Option<Result<ResolvedAddrs>>) -> Option<ResolvedAddrs> {
+    match result {
+        Some(Ok(addrs)) if !addrs.is_empty() => Some(addrs),
+        Some(Ok(_)) => {
+            debug!("receiver lookup of {host} returned no addresses; staying put");
+            None
+        }
+        Some(Err(e)) => {
+            debug!("receiver lookup of {host} failed ({e}); staying put");
+            None
+        }
+        None => {
+            warn!(
+                "receiver lookup of {host} timed out after {:?}; staying put",
+                RESOLVE_TIMEOUT
+            );
+            None
+        }
     }
 }
 

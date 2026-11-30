@@ -2,12 +2,16 @@ mod client_dedup;
 mod client_pin;
 mod connections;
 mod egress_tick;
+#[cfg(unix)]
+mod handoff;
 mod housekeeping;
 mod links;
 mod no_link_log;
 mod packet_handler;
 mod rehome;
 mod reload;
+#[cfg(unix)]
+mod reload_dns;
 pub(crate) use reload::{normalise_link_weights, parse_ip_line};
 mod sequence;
 mod status;
@@ -234,14 +238,13 @@ pub async fn run_sender_with_config(
     // uplinks, start with an EMPTY pool, and wait for a SIGHUP reload. CeraUI
     // writes the IP file and signals the sender only once interfaces appear, so
     // exiting here would crash-loop the device before the first modem is up.
-    let links = match unless_shutdown!(link_source.startup()) {
-        Ok(links) => links,
+    let (links, startup_map) = match unless_shutdown!(link_source.prepare_startup(false)) {
+        Ok(prepared) => prepared,
         Err(e) => {
             warn!("ips file unreadable at startup ({e:#}); starting with an empty uplink pool");
-            SmallVec::new()
+            (SmallVec::new(), None)
         }
     };
-    shared_stats.set_bind_map(link_source.report().clone());
     debug!(
         "uplinks loaded: {}",
         links
@@ -283,6 +286,18 @@ pub async fn run_sender_with_config(
         &binder,
         &mut conn_io,
     ));
+    if let Some(update) = startup_map {
+        #[cfg(target_os = "linux")]
+        if let Some(generation) = update.generation() {
+            for io in conn_io.values_mut() {
+                io.egress.set_birth_map(generation);
+            }
+        }
+        link_source.finish_startup(update, links.len(), connections.len());
+    }
+    // Until the first housekeeping sample, `get_stats` must already report the
+    // committed startup mode rather than the default `absent`.
+    shared_stats.set_bind_map(link_source.report().clone());
 
     let mut reg = SrtlaRegistrationManager::new();
 
@@ -346,8 +361,14 @@ pub async fn run_sender_with_config(
     // past the all-failed window, and only then to follow the receiver hostname
     // to a genuinely new address. `--no-rehome` turns it off entirely.
     let mut rehome = RehomeGate::new(config.rehome_on_failure());
-    let receiver_resolver = crate::net::DnsResolver;
-    let mut pending_changes: Option<PendingConnectionChanges> = None;
+    #[cfg(unix)]
+    let mut reload_dns = reload_dns::ReloadDns::new();
+    #[cfg(unix)]
+    let mut pending_changes: Option<SmallVec<crate::net::UplinkSpec, 4>> = None;
+    #[cfg(unix)]
+    let mut pending_map: Option<links::MapUpdate> = None;
+    #[cfg(unix)]
+    let mut pending_handoff: Option<handoff::Handoff> = None;
     // Weak-link classifier. Its per-link `weak` verdict is consumed by
     // Enhanced selection as an admission gate.
     let mut weak_link_filter = srtla_core::selection::classifier::WeakLinkFilter::new();
@@ -381,6 +402,106 @@ pub async fn run_sender_with_config(
         {
             warn!("initial housekeeping failed: {err}");
         }
+    }
+
+    #[cfg(unix)]
+    macro_rules! commit_reload {
+        ($plan:expr, $staged:expr, $update:expr) => {{
+            shared_stats.observe_session_bytes(&connections);
+            connections::apply_reload(
+                connections::ReloadPool {
+                    connections: &mut connections,
+                    conn_io: &mut conn_io,
+                    last_selected_idx: &mut last_selected_idx,
+                    seq_tracker: &mut seq_tracker,
+                    reg: &mut reg,
+                },
+                $plan,
+                $staged,
+            );
+            if let Some(update) = $update {
+                link_source.commit(update);
+            }
+            info!("connection changes applied successfully");
+            sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
+            // Bootstrap an empty start without restarting established groups.
+            if !connections.is_empty() {
+                let probes = reg.start_probing(&mut connections, srtla_core::utils::now_ms());
+                for (conn_id, pkt) in probes {
+                    if let Some(io) = conn_io.get(&conn_id) {
+                        let _ = io.send_control_padded(&pkt).await;
+                    }
+                }
+            }
+        }};
+    }
+
+    #[cfg(unix)]
+    macro_rules! check_reload_shutdown {
+        () => {
+            // Keep the loop fair, but don't dial or promote on a ready shutdown.
+            let shutdown = tokio::select! {
+                biased;
+                _ = sigterm.recv() => Some("SIGTERM"),
+                _ = sigint.recv() => Some("SIGINT"),
+                () = std::future::ready(()) => None,
+            };
+            if let Some(signal) = shutdown {
+                info!("received {signal} - shutting down");
+                on_shutdown.run();
+                return Ok(());
+            }
+        };
+    }
+
+    #[cfg(unix)]
+    macro_rules! apply_prepared_reload {
+        ($plan:expr, $answer:expr) => {{
+            check_reload_shutdown!();
+            let plan = $plan;
+            let update = pending_map.take();
+            #[cfg(target_os = "linux")]
+            let birth = update.as_ref().and_then(links::MapUpdate::generation);
+            let staged =
+                connections::stage_reload(&plan, $answer, (receiver_host, receiver_port, &binder));
+            #[cfg(target_os = "linux")]
+            let staged = staged.map(|opened| {
+                let mut opened = opened?;
+                if let (Some(generation), Some((_, io))) = (birth, &mut opened) {
+                    io.egress.set_birth_map(generation);
+                }
+                Ok(opened)
+            });
+            match update {
+                Some(update) if update.is_candidate() => {
+                    match staged.collect::<Result<connections::StagedUplinks>>() {
+                        Ok(staged) if plan.needs_handoff(&connections, &conn_io) => {
+                            match handoff::Handoff::new(
+                                (plan, staged, update),
+                                (link_source.adopted_order(), rehome.rehome_count(), &reg),
+                            ) {
+                                Ok(waiting) => pending_handoff = Some(waiting),
+                                Err(error) => {
+                                    warn!(
+                                        "mapped reload refused; retaining live sockets: {error:#}"
+                                    );
+                                    link_source.admission_failed();
+                                }
+                            }
+                        }
+                        Ok(staged) => commit_reload!(plan, staged, Some(update)),
+                        Err(error) => {
+                            warn!("mapped reload refused; retaining live sockets: {error:#}");
+                            link_source.admission_failed();
+                        }
+                    }
+                }
+                update => {
+                    let staged = connections::stage_best_effort(staged);
+                    commit_reload!(plan, staged, update);
+                }
+            }
+        }};
     }
 
     // Use a macro to avoid duplicating the event loop for Unix/non-Unix
@@ -498,6 +619,14 @@ pub async fn run_sender_with_config(
                         ).await {
                             warn!("housekeeping failed: {err}");
                         }
+                        #[cfg(unix)]
+                        if pending_handoff.as_ref().is_some_and(|waiting| {
+                            !waiting.same_bond((&connections, &conn_io), rehome.rehome_count(), &reg)
+                        }) {
+                            pending_handoff = None;
+                            warn!("mapped handoff refused: receiver changed before confirmation");
+                            link_source.admission_failed();
+                        }
 
                         // Run the weak-link classifier and per-link CC
                         // controller, stamp results onto each connection
@@ -522,55 +651,36 @@ pub async fn run_sender_with_config(
                                 loss_degraded: cc_snap.map(|s| s.loss_degraded).unwrap_or(false),
                             });
                         }
-                        shared_stats.update(
+                        shared_stats.update_with_map(
                             &connections,
                             &housekeeping_snap,
                             Some(&classification),
                             Some(&link_cc_snapshots),
                             Some(&link_identities(&connections, &conn_io)),
+                            Some(link_source.report()),
+                            #[cfg(target_os = "linux")]
+                            conn_io
+                                .iter()
+                                .filter_map(|(&id, io)| Some((id, io.egress.observation_sample()?)))
+                                .collect(),
                         );
 
                         // Fan the fresh snapshot out to any `stats` subscribers
                         // on the async control socket; skip snapshot cloning
                         // and JSON serialization when nobody is subscribed.
                         if subscription_hub.has_subscribers() {
-                            let snap = shared_stats.get();
+                            let snap = shared_stats.push_snapshot();
                             subscription_hub.publish_serialize("stats", &snap).await;
                         }
 
-                        if let Some(changes) = pending_changes.take()
-                            && let Some(new_links) = changes.new_links
-                        {
+                        #[cfg(unix)]
+                        if let Some(new_links) = pending_changes.take() {
                             info!("applying queued connection changes: {} uplinks", new_links.len());
-                            apply_connection_changes(
-                                &mut connections,
-                                &mut conn_io,
-                                &new_links,
-                                &changes.receiver_host,
-                                changes.receiver_port,
-                                &mut last_selected_idx,
-                                &mut seq_tracker,
-                                &binder,
-                                &receiver_resolver,
-                                &mut reg,
-                            ).await;
-                            info!("connection changes applied successfully");
-                            sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
-                            // Bootstrap registration when a reload populated an
-                            // empty pool. `start_probing` self-guards (no-op once
-                            // probing has begun), so this only fires on the
-                            // empty-pool -> first-uplinks transition and never
-                            // disturbs an established bond's reload.
-                            if !connections.is_empty() {
-                                let probes = reg.start_probing(
-                                    &mut connections,
-                                    srtla_core::utils::now_ms(),
-                                );
-                                for (conn_id, pkt) in probes {
-                                    if let Some(io) = conn_io.get(&conn_id) {
-                                        let _ = io.send_control_padded(&pkt).await;
-                                    }
-                                }
+                            let plan = connections::ReloadPlan::inspect(&connections, &conn_io, &new_links);
+                            if plan.needs_lookup() {
+                                reload_dns.start(new_links, plan.pinned, rehome.rehome_count(), (receiver_host, receiver_port), true);
+                            } else {
+                                apply_prepared_reload!(plan, None);
                             }
                         }
 
@@ -636,11 +746,8 @@ pub async fn run_sender_with_config(
                                 "ips file has an invalid entry starting at line {line}; applying valid IPs only"
                             );
                         }
-                        pending_changes = Some(PendingConnectionChanges {
-                            new_links: Some(specs_from_ips(&ips, &weights)),
-                            receiver_host: receiver_host.to_string(),
-                            receiver_port,
-                        });
+                        reload_dns.supersede();
+                        pending_changes = Some(specs_from_ips(&ips, &weights));
                         info!(
                             "uplink IP changes queued for next processing cycle: {}",
                             describe_weights(&ips, &weights)
@@ -671,23 +778,61 @@ pub async fn run_sender_with_config(
             .await;
         }
         Some((order, read)) = bind_map_rx.recv() => {
-            match link_source.adopt_reload(order, read) {
+            match link_source.prepare_reload(order, read) {
                 None => info!("bind-map reload finished after a newer one; ignoring it"),
-                Some(new_links) => {
-                    shared_stats.set_bind_map(link_source.report().clone());
+                Some((new_links, update)) => {
+                    // Even a failed newer pair read is adopted under ADR-003.
+                    reload_dns.supersede();
+                    if pending_handoff.take().is_some() {
+                        debug!("newer bind-map read superseded pending handoff");
+                    }
                     if new_links.is_empty() {
-                        // Every degraded arm that still has something to run returns a
-                        // non-empty set, so an empty one means the ips file itself was
-                        // unusable. Tearing down a live bond for that would be worse
-                        // than ignoring the reload.
-                        warn!("bind-map reload produced no usable uplinks; keeping current connections");
+                        pending_changes = None;
+                        pending_map = None;
+                        // An adopted refusal fences queued and in-flight work,
+                        // but must never replan the already running mapped rows.
+                        if update.is_candidate() {
+                            warn!("mapped reload has no usable source rows; retaining live sockets");
+                            link_source.admission_failed();
+                        } else {
+                            link_source.commit(update);
+                        }
                     } else {
-                        pending_changes = Some(PendingConnectionChanges {
-                            new_links: Some(new_links),
-                            receiver_host: receiver_host.to_string(),
-                            receiver_port,
-                        });
+                        pending_changes = Some(new_links);
+                        pending_map = Some(update);
                         info!("uplink changes queued for next processing cycle");
+                    }
+                }
+            }
+        }
+        ready = reload_dns.next() => {
+            let epoch = rehome.rehome_count();
+            let (links, plan, action) = ready.revalidate(&connections, &conn_io, epoch);
+            let answer = match action {
+                reload_dns::ReloadAction::Apply(answer) => answer,
+                reload_dns::ReloadAction::Replan => {
+                    reload_dns.start(links, plan.pinned, epoch, (receiver_host, receiver_port), false);
+                    continue;
+                }
+            };
+            apply_prepared_reload!(plan, answer);
+        }
+        result = handoff::next(&mut pending_handoff) => {
+            check_reload_shutdown!();
+            if let Some(mut waiting) = pending_handoff.take() {
+                let result = result.and_then(|witness| waiting.confirm(
+                    witness,
+                    (&connections, &conn_io),
+                    (link_source.adopted_order(), rehome.rehome_count(), &mut reg),
+                ));
+                match result {
+                    Ok(()) => {
+                        info!("mapped handoff confirmed on the current receiver group");
+                        commit_reload!(waiting.plan, waiting.staged, Some(waiting.update));
+                    }
+                    Err(error) => {
+                        warn!("mapped handoff refused; retaining live sockets: {error:#}");
+                        link_source.admission_failed();
                     }
                 }
             }

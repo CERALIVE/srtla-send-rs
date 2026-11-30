@@ -96,6 +96,10 @@ async fn an_older_reload_finishing_last_does_not_replace_the_newer_links() {
     // this proves which mapping stayed in force.
     pair.publish(3, "other");
     assert_eq!(reload_now(&mut source).await, [id("newer")]);
+    assert_eq!(
+        source.report().bind_map_status,
+        BindMapStatusRecord::from(BindMapStatus::Degraded(DegradedReason::Malformed))
+    );
 }
 
 /// Both reads were validated against generation 1. The first applies
@@ -117,6 +121,10 @@ async fn a_second_overlapping_read_with_the_same_generation_and_other_rows_is_re
     assert_eq!(link_ids(&applied), [id("first")]);
     let kept = source.adopt_reload(second_order, second_read).unwrap();
     assert_eq!(link_ids(&kept), [id("first")]);
+    pair.publish(2, "first");
+    assert_eq!(reload_now(&mut source).await, [id("first")]);
+    pair.publish(2, "second");
+    assert_eq!(reload_now(&mut source).await, [id("first")]);
     assert_eq!(
         source.report().disposition.state,
         BindMapDisposition::RetainedLastValid.as_str()
@@ -174,6 +182,30 @@ async fn a_failed_newer_read_still_supersedes_an_older_one() {
     // applied mapping, so this proves it stayed in force.
     pair.publish(1, "other");
     assert_eq!(reload_now(&mut source).await, [id("start")]);
+    assert_eq!(
+        source.report().bind_map_status,
+        BindMapStatusRecord::from(BindMapStatus::Degraded(DegradedReason::Malformed))
+    );
+}
+
+#[tokio::test]
+async fn public_reload_reports_no_collision_when_the_ip_file_becomes_unreadable() {
+    let pair = Pair::new();
+    std::fs::write(pair.ips(), "127.0.0.1\n127.0.0.1\n").unwrap();
+    let mut source = pair.started_source().await;
+    assert_eq!(
+        source.report().disposition.state,
+        BindMapDisposition::StartupCollisionExcluded.as_str()
+    );
+    assert_eq!(source.report().disposition.collisions.len(), 1);
+
+    std::fs::remove_file(pair.ips()).unwrap();
+    assert!(reload_now(&mut source).await.is_empty());
+    assert_eq!(
+        source.report().disposition.state,
+        BindMapDisposition::LegacyUniqueOnly.as_str()
+    );
+    assert!(source.report().disposition.collisions.is_empty());
 }
 
 /// Both reads started against generation 1. The first applies generation 2;

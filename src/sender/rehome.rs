@@ -92,6 +92,11 @@ impl RehomeGate {
         }
     }
 
+    #[cfg(any(unix, test, feature = "test-internals"))]
+    pub fn rehome_count(&self) -> u64 {
+        self.rehomes
+    }
+
     /// Claim this tick's probe slot, or report that the rate limit (or the
     /// opt-out) forbids one. Pure aside from the stamp it records.
     fn claim_probe(&mut self, now: u64) -> bool {
@@ -205,10 +210,6 @@ impl RehomeGate {
             last_probe_ms: None,
             rehomes: 0,
         }
-    }
-
-    pub fn rehome_count(&self) -> u64 {
-        self.rehomes
     }
 }
 

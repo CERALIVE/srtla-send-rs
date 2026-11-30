@@ -61,6 +61,24 @@
   `schema_version` names the shape of the REQUIRED fields;
   never bump it for an additive field. Types are projected from `src/bind_map/report.rs`;
   do not introduce a parallel status type.
+- **Bind observation: one OPTIONAL per-connection field, Linux only, `schema_version`
+  stays 1** (owner scope decision 2026-11-29, "Extend SRTLA"). A mapped socket whose
+  `SO_BINDTODEVICE` device, source IP and non-zero port read back as requested, and
+  whose interface's `/proc/thread-self/net/dev_snmp6/<iface>` key is identical before
+  and after the bind, carries `bind_observation {generation, dev, inode, ifindex, birth_map?}`
+  (decimal strings, after `link_id`). `ifindex` is the index the interface resolved to
+  for this bind, so a consumer can check a proc entry it opened after the bind. `generation` is the socket's own
+  `BatchUdpSocket` generation; `birth_map` is the sidecar generation under which the link was
+  admitted (startup or staged reload), and the link keeps it across later maps it
+  survives and across socket rebuilds. The observation is owned by `EgressLifecycle` and retired on every rebind,
+  adoption, send fault and interface poll change, so a cached snapshot never shows a
+  retired socket's proof. `get_stats` re-stats the proc entry at reply time and omits a
+  mismatch; the file and `stats` pushes carry the last unretired hint only. `get_stats`
+  alone adds top-level `sender_pid` because the control path is reused across launches.
+  The proof uses `stat`, never a descriptor, so it cannot take a socket's slot under
+  descriptor pressure. Unmapped, non-Linux or unverifiable links omit the field. It is
+  evidence for a consumer that holds the adapter itself, not identity. `src/net/egress.rs`,
+  `src/sender/connections.rs`, `src/stats.rs`.
 - **Fixtures.** `tests/fixtures/*.json` are the producer goldens, written by
   `tests/telemetry_fixtures.rs` (regenerate deliberately with
   `UPDATE_GOLDEN=1 cargo test --test telemetry_fixtures`). `telemetry-legacy-producer.json`
@@ -84,8 +102,10 @@
   socket key recreates the socket and the registration rather than carrying
   interface-scoped state across (`src/sender/connections.rs`).
 - **The interface is re-resolved by name every housekeeping tick.** A changed ifindex
-  forces a rebind; a vanished interface puts the link in a `removed` state that waits
-  for a reload; an `ENODEV` send does the same from the data path. Per-interface
+  forces a rebind; a vanished interface puts the link in a `removed` state; an
+  `ENODEV` send does the same from the data path. When the name resolves again the
+  link rebinds without waiting for a reload (decided 2026-11-30: the old socket still
+  names the departed interface and carried nothing). Per-interface
   default-route presence is observed read-only from `/proc/net/route` and reported on
   its own axis (a lost route is a `WARN`, a regained one an `INFO`; `Unknown` crossings
   are silent). No policy routing is ever installed. `src/net/egress.rs`,
@@ -96,8 +116,10 @@
   synchronous file read held up by slow storage would stall it. Overlapping reads can
   finish out of order, so each is numbered and one that finishes after a newer read was
   adopted is dropped, and the generation rule is checked at adoption against the mapping
-  applied by then: an older or
-  conflicting uplink set never replaces a newer one (ADR-003 §4.3). Without `--bind-map`, SIGHUP is upstream's reload plus the guard below.
+  applied by then. Adoption, not readiness, fences older work. A rejected read
+  cannot replay configured rows on a mapped bond; a coherent replacement only
+  commits after all required sockets open (ADR-003 §§4.3, 6). Without `--bind-map`,
+  SIGHUP is upstream's best-effort reload plus the guard below.
 - **IP-list reload (`SIGHUP`)** keeps surviving uplinks' sockets and registrations (no
   re-handshake) and rebuilds the pool in file order. A reload resolving to zero valid
   source IPs is refused with a specific log and the stream keeps running on the
@@ -106,7 +128,11 @@
   receiver name is looked up once for the bond, and each uplink dials the first answer in
   its own address family; an uplink whose family the answers lack is not dialed. A reload
   pins new uplinks to the bond's current address in their family and looks up only a
-  family the bond has no address in. A re-home whose answer lacks a family drops that
+  family the bond has no address in. This lookup must not stall forwarding or mutate the
+  live pool while it is pending. A superseded reload, changed receiver pins or an
+  actual receiver re-home cannot dial from the obsolete answer. Ordinary first
+  REG2 establishes the group without moving the receiver and does not invalidate
+  an otherwise current answer. A re-home whose answer lacks a family drops that
   family's uplinks until the next reload, and an answer no uplink can reach is refused.
   A failed lookup at startup dials nothing and waits for `SIGHUP` (fork behaviour, no
   crash loop). An IPv4-mapped source (`::ffff:a.b.c.d`) counts as IPv4: it gets an IPv4

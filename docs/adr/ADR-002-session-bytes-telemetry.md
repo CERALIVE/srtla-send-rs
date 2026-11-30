@@ -129,10 +129,12 @@ Forgetting a departed link — rather than subtracting it out — is precisely w
 makes the total monotonic across a reload. Bookkeeping stays bounded because the
 map is pruned to the live set on every observation.
 
-The accumulator is advanced in `SharedStats::update()`, which the sender's
-housekeeping tick calls **before** it applies any queued SIGHUP connection
-changes. A link removed by a reload therefore always has its final delta banked
-on the tick that precedes its teardown.
+The sender advances the accumulator in `SharedStats::update()` on each
+housekeeping tick. A valid SIGHUP reload also samples the old live pool
+immediately before applying connection changes, so bytes queued since the last
+tick are banked before any link is removed. This extra observation does not
+update the stats snapshot. The next housekeeping update includes the banked
+bytes and prunes bookkeeping for the departed links.
 
 ### Consumer contract
 

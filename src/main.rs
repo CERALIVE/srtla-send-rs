@@ -473,7 +473,7 @@ fn spawn_telemetry_sink(
             let Some(writer) = weak.upgrade() else {
                 return;
             };
-            writer.publish_prebuilt(&telemetry_file::build_current_telemetry_json(&stats.get()));
+            writer.publish_prebuilt(&stats.build_telemetry_file());
         }
     });
     Ok(writer)
