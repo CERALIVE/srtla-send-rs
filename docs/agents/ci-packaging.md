@@ -21,7 +21,7 @@ Two workflows. Both build on the pinned nightly; neither publishes a binding.
 binary at `/usr/bin/srtla_send`, `Architecture` `arm64`/`amd64`, filename
 **`srtla_<ver>_<arch>.deb`** (it re-runs the image pipeline's `*${ARCH}*.deb` fetch glob
 as a self-test), `Conflicts`/`Replaces` on the retired transitional package name. The
-version comes from `Cargo.toml` (**`4.2.0`**), follows upstream's semver line (not
+version comes from `Cargo.toml` (**`4.3.0`**), follows upstream's semver line (not
 CalVer), and a tag build must be `v<version>`; the script rejects a mismatch. It normalizes
 the staged package tree to `u=rwX,go=rX`, so the modes inside the package are the same
 under any caller umask that leaves the owner's own permissions (`022`, `027`, `077`), while
