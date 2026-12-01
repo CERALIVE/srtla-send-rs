@@ -306,3 +306,40 @@ fn dry_run_validates_the_sidecar_too_and_refuses_an_unusable_one() {
         "the ADR-003 degraded reason must be reported verbatim; got: {stderr}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dry_run_refuses_canonical_aliases_on_one_interface() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ips = dir.path().join("srtla_ips");
+    let sidecar = dir.path().join("bind_map.json");
+    let contents = "127.0.0.1\n::ffff:127.0.0.1\n";
+    publish(&ips, contents);
+    publish(
+        &sidecar,
+        &sidecar_for(contents, 1)
+            .replace("wwan0", "lo")
+            .replace("wwan1", "lo"),
+    );
+
+    let out = Command::new(BIN)
+        .args(["0", "127.0.0.1", "5001"])
+        .arg(&ips)
+        .arg("--dry-run")
+        .arg("--bind-map")
+        .arg(&sidecar)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn srtla_send");
+
+    assert!(
+        !out.status.success(),
+        "dry run accepted aliases: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("repeats the socket key (127.0.0.1, lo)"),
+        "{stderr}"
+    );
+}

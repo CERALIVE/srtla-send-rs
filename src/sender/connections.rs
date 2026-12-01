@@ -111,6 +111,7 @@ pub(super) struct ReloadPlan {
     pub pinned: crate::net::ResolvedAddrs,
     desired: SmallVec<UplinkSpec, 4>,
     claimed: SmallVec<Option<u64>, 4>,
+    ambiguous_keys: HashSet<SocketKey>,
 }
 
 impl ReloadPlan {
@@ -121,25 +122,30 @@ impl ReloadPlan {
     ) -> Self {
         // Pin before any removals, even when the reload replaces every uplink.
         let pinned = pinned_remotes(connections, conn_io);
-        // Dedup on socket key, not address alone, so twin modems stay distinct.
+        // Only legacy deduplicates. A mapped row must be accounted for even
+        // when its written IP aliases another row's effective bind.
         let mut seen = HashSet::new();
         let desired: SmallVec<_, 4> = new_links
             .iter()
-            .filter(|spec| seen.insert(spec.socket_key()))
+            .filter(|spec| spec.link_id.is_some() || seen.insert(spec.socket_key()))
             .cloned()
             .collect();
         let mut survivors = Survivors::index(connections, conn_io);
         let claimed = desired.iter().map(|spec| survivors.claim(spec)).collect();
+        let ambiguous_keys = ambiguous_mapped_keys(&desired);
         Self {
             pinned,
             desired,
             claimed,
+            ambiguous_keys,
         }
     }
 
     pub(super) fn needs_lookup(&self) -> bool {
         self.desired.iter().zip(&self.claimed).any(|(spec, id)| {
-            id.is_none() && select_remote_for_source(&self.pinned, spec.ip).is_err()
+            id.is_none()
+                && !self.ambiguous_keys.contains(&spec.effective_bind_key())
+                && select_remote_for_source(&self.pinned, spec.ip).is_err()
         })
     }
 
@@ -158,6 +164,27 @@ impl ReloadPlan {
                 .iter()
                 .any(|conn| usable(conn) && self.claimed.contains(&Some(conn.conn_id)))
     }
+}
+
+fn ambiguous_mapped_keys(links: &[UplinkSpec]) -> HashSet<SocketKey> {
+    let mut seen = HashSet::new();
+    links
+        .iter()
+        .filter(|spec| spec.link_id.is_some())
+        .map(UplinkSpec::effective_bind_key)
+        .filter(|key| !seen.insert(key.clone()))
+        .collect()
+}
+
+fn check_bind_key(spec: &UplinkSpec, ambiguous: &HashSet<SocketKey>) -> Result<()> {
+    if ambiguous.contains(&spec.effective_bind_key()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("ambiguous effective socket bind for {}", spec.origin()),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 type OpenedUplink = (SrtlaConnection, ConnIo);
@@ -182,6 +209,7 @@ pub(super) fn stage_reload<'a>(
         .iter()
         .zip(&plan.claimed)
         .map(move |(spec, id)| {
+            check_bind_key(spec, &plan.ambiguous_keys)?;
             if id.is_some() {
                 Ok(None)
             } else {
@@ -382,8 +410,11 @@ fn dial_connections(
     conn_io: &mut ConnIoMap,
 ) -> SmallVec<SrtlaConnection, 4> {
     let mut connections = SmallVec::new();
+    let ambiguous = ambiguous_mapped_keys(links);
     for spec in links {
-        match open_uplink(spec, answers, (receiver_host, receiver_port, binder)) {
+        match check_bind_key(spec, &ambiguous)
+            .and_then(|()| open_uplink(spec, answers, (receiver_host, receiver_port, binder)))
+        {
             Ok(opened) => connections.push(publish_uplink(opened, conn_io)),
             Err(error) => warn!("{error:#}"),
         }

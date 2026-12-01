@@ -62,6 +62,15 @@ impl UplinkSpec {
         }
     }
 
+    /// What the binder actually uses. The written IP still belongs to the
+    /// sidecar's positional correspondence and the link's configuration.
+    pub(crate) fn effective_bind_key(&self) -> SocketKey {
+        SocketKey {
+            ip: self.ip.to_canonical(),
+            iface: self.iface.clone(),
+        }
+    }
+
     /// How this uplink names its own egress in a failure line.
     ///
     /// Bare `ip` for an unmapped link, so the shipped

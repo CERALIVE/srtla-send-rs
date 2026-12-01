@@ -224,6 +224,8 @@ With a mapping in place, a link's socket is bound to its interface with `SO_BIND
 
 Each `SIGHUP` reads the pair on its own task, so two reloads can overlap. A read that finishes after a newer one was applied is dropped, and the generation rule is checked against the mapping in force when a read is applied, not the one in force when it started, so an older or conflicting mapping never replaces a newer one ([ADR-003 §4.3](docs/adr/ADR-003-bind-map-contract.md#43-overlapping-reloads)).
 
+IPv4 and IPv4-mapped spellings of the same address on one interface cannot be installed as separate links. Startup leaves out both colliding rows, `--dry-run` fails, and a live reload refuses the entire replacement without retrying. The same IP on different interfaces is still allowed.
+
 ### Capability probe
 
 A supervisor has to decide **before spawning** whether the installed binary understands the optional flags. `--capabilities-json` answers that:
