@@ -382,10 +382,14 @@ That is the point: an operator with two modems and one visible link gets told wh
 is ever bound to a guessed interface.
 
 A coherent startup pair opens each usable mapped socket, even if another cannot
-open. An empty pool still waits for `SIGHUP`. An incomplete startup does not set
-the generation baseline. If it opened mapped sockets, a later rejected read
-keeps those sockets as-is rather than falling back to legacy. With no mapped
-sockets or committed map, duplicate-safe fallback still applies.
+open. IPv4 and its IPv4-mapped spelling describe the same effective bind on one
+interface. Neither colliding row opens, and `--dry-run` rejects the pair.
+Positional correspondence still uses the written IPs; the same effective IP on
+different interfaces is allowed. An empty pool still waits for `SIGHUP`. An
+incomplete startup does not set the generation baseline. If it opened mapped
+sockets, a later rejected read keeps those sockets as-is rather than falling
+back to legacy. With no mapped sockets or committed map, duplicate-safe
+fallback still applies.
 
 ### 6.2 RELOAD — a valid map was applied, and the new read is degraded
 
@@ -401,10 +405,11 @@ move already dropped a family from the running bond.
 
 A coherent, nonempty replacement becomes the generation baseline only after all
 required new sockets can open. The sender stages those sockets without changing
-the live pool. If a socket cannot open or lacks a receiver address, the sender
-drops the staged sockets and leaves the old sockets, registration and weights
-alone. When comparing a corrected pair, neither a failed replacement nor a
-partial startup is a committed generation.
+the live pool. If a socket cannot open, lacks a receiver address, or aliases
+another row's effective bind, the sender drops the staged sockets and leaves the
+old sockets, registration and weights alone. An alias error does not trigger
+an automatic retry. When comparing a corrected pair, neither a failed
+replacement nor a partial startup is a committed generation.
 
 If a coherent reload would remove every usable registered uplink, the sender
 keeps the incumbent pool forwarding until a wanted staged socket registers on

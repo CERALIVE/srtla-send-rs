@@ -67,6 +67,49 @@ fn the_first_snapshot_already_reports_the_startup_map() {
 }
 
 #[test]
+fn canonical_aliases_never_join_a_mapped_startup_pool() {
+    let f = Fixture::spawn(
+        true,
+        "127.0.0.1\n127.0.0.2\n::ffff:127.0.0.2\n",
+        &["independent", "plain", "alias"],
+    );
+    let peer = f.register();
+    let stats = f.stats();
+    assert_eq!(stats["total_links"], 1, "startup pool: {stats}");
+    assert_eq!(stats["links"][0]["link_id"], "independent");
+    assert_eq!(stats["bind_map_status"]["state"], "degraded");
+    assert_eq!(stats["disposition"]["state"], "mapped");
+    f.data(919, peer);
+}
+
+#[test]
+fn canonical_aliases_refuse_the_entire_mapped_reload() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    let peer = f.register();
+    f.data(920, peer);
+    let before = f.stats();
+
+    // All rows can open locally. Stage a disjoint addition before hitting
+    // the collision, which includes a row that would otherwise survive.
+    f.write_map(
+        "127.0.0.2\n127.0.0.1 7\n::ffff:127.0.0.1\n",
+        2,
+        &["addition", "incumbent", "alias"],
+    );
+    f.hup();
+    let after = f.wait_next_stats(|s| {
+        s["bind_map_status"]["state"] == "degraded" || s["links"][0]["link_id"] == "addition"
+    });
+    assert_eq!(after["total_links"], 1, "reload pool: {after}");
+    assert_eq!(after["bind_map_status"]["state"], "degraded");
+    assert_eq!(after["disposition"]["state"], "retained_last_valid");
+    for key in ["link_id", "weight", "srtla_ack_epoch", "connected"] {
+        assert_eq!(after["links"][0][key], before["links"][0][key], "{key}");
+    }
+    f.data(921, peer);
+}
+
+#[test]
 fn initial_reg2_keeps_the_accepted_reload_on_the_current_bond() {
     let f = Fixture::start(false, IPV4, None);
     let (reg1, peer) = f.reg1();

@@ -102,7 +102,7 @@ pub fn validate_pair(
 
     let mut rows = parse_rows(&doc, ctx.ifaces)?;
     check_correspondence(&rows, ips.accepted())?;
-    check_uniqueness(&rows)?;
+    check_uniqueness(&rows, |ip| ip)?;
     for (row, &weight) in rows.iter_mut().zip(ips.weights()) {
         row.weight = weight;
     }
@@ -176,15 +176,19 @@ fn check_correspondence(rows: &[BindMapRow], accepted: &[IpAddr]) -> Result<(), 
     Ok(())
 }
 
-/// `(ip, iface)` is the socket key and `link_id` is the identity; neither may repeat.
-fn check_uniqueness(rows: &[BindMapRow]) -> Result<(), BindMapError> {
+/// The pair read uses written IPs; dry-run additionally checks effective binds.
+pub(super) fn check_uniqueness(
+    rows: &[BindMapRow],
+    socket_ip: impl Fn(IpAddr) -> IpAddr,
+) -> Result<(), BindMapError> {
     let mut pairs = HashSet::new();
     let mut ids = HashSet::new();
     for (index, row) in rows.iter().enumerate() {
-        if !pairs.insert((row.ip, row.iface.clone())) {
+        let ip = socket_ip(row.ip);
+        if !pairs.insert((ip, row.iface.clone())) {
             return Err(BindMapError::DuplicatePair {
                 index,
-                ip: row.ip,
+                ip,
                 iface: row.iface.as_str().to_string(),
             });
         }

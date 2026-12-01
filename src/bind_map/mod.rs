@@ -59,5 +59,7 @@ pub async fn dry_run_validate(ips_file: &str, sidecar: &str) -> Result<MappedPoo
         },
     )
     .await?;
-    pair.map
+    let pool = pair.map?;
+    coherence::check_uniqueness(&pool.rows, |ip| ip.to_canonical())?;
+    Ok(pool)
 }
