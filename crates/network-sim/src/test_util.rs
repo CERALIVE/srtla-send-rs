@@ -30,8 +30,13 @@ pub fn check_privileges() -> bool {
 /// cleanup can delete such a name without hitting another harness run's namespace.
 pub fn unique_ns_name(prefix: &str) -> String {
     let seq = NS_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let gated = std::env::var_os(crate::topology::NETNS_RECORD_ENV).is_some();
-    ns_name(prefix, std::process::id() % 0xffff, seq, gated)
+    ns_name(prefix, std::process::id() % 0xffff, seq, gated())
+}
+
+/// True under `scripts/netns_test_gate.sh`, which names the file it records the
+/// run's namespaces and veth pairs in.
+pub(crate) fn gated() -> bool {
+    std::env::var_os(crate::topology::NETNS_RECORD_ENV).is_some()
 }
 
 fn ns_name(prefix: &str, pid: u32, seq: u32, gated: bool) -> String {

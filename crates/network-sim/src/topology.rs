@@ -93,8 +93,17 @@ impl Namespace {
         local_ip: &str,
         peer_ip: &str,
     ) -> Result<()> {
-        // Clean up stale veth (idempotent)
-        let _ = sudo(&["ip", "link", "del", local_iface]);
+        let record = std::env::var_os(NETNS_RECORD_ENV);
+        // Clean up stale veth (idempotent). Not under the gate: there the name
+        // may be another run's, and the gate removes this run's own leftovers.
+        if record.is_none() {
+            let _ = sudo(&["ip", "link", "del", local_iface]);
+        }
+        // `link` before the add, so the gate still hears of a pair a killed run
+        // left in the host namespace before the ends moved into their namespaces.
+        if let Some(record) = &record {
+            record_namespace(Path::new(record), "link", local_iface)?;
+        }
 
         // Create pair in host namespace
         sudo_checked(&[
@@ -209,7 +218,8 @@ mod tests {
                 "#!/bin/sh\nrec=\nif [ -f '{record}' ]; then\nwhile IFS= read -r line; do \
                  rec=\"$rec$line,\"; done < '{record}'\nfi\nprintf '%s | %s\\n' \"$*\" \"$rec\" \
                  >> '{calls}'\ncase \"$*\" in\n'ip netns add taken') exit 1 ;;\n'stat -c %i \
-                 /run/netns/mine') echo 4242 ;;\nesac\n",
+                 /run/netns/mine') echo 4242 ;;\n'stat -c %i /run/netns/peer') echo 4343 \
+                 ;;\nesac\n",
                 record = record.display(),
                 calls = calls.display()
             ),
@@ -233,6 +243,18 @@ mod tests {
         assert!(
             calls
                 .lines()
+                .any(|line| line.starts_with("ip link add vs-1-0 ")
+                    && line.ends_with(",link vs-1-0,")),
+            "the veth pair is on record before `ip link add` runs; calls:\n{calls}"
+        );
+        assert!(
+            !calls.contains("ip link del vs-1-0"),
+            "under the gate a link name that may be another run's is never deleted; \
+             calls:\n{calls}"
+        );
+        assert!(
+            calls
+                .lines()
                 .any(|line| line == "ip netns add mine | pending mine,"),
             "`pending` must be on record, and `created` not yet, when the add runs; \
              calls:\n{calls}"
@@ -243,7 +265,8 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(&record).unwrap(),
-            "pending mine\ncreated mine 4242\npending taken\n"
+            "pending mine\ncreated mine 4242\npending taken\npending peer\ncreated peer \
+             4343\nlink vs-1-0\n"
         );
     }
 
@@ -261,6 +284,10 @@ mod tests {
             Namespace::new("taken").is_err(),
             "the stub add of 'taken' fails"
         );
+        let peer = Namespace::new("peer").expect("the stub add of 'peer' succeeds");
+        mine.add_veth_link(&peer, "vs-1-0", "vr-1-0", "10.0.0.1/24", "10.0.0.2/24")
+            .expect("the stub accepts every veth call");
+        drop(peer);
         drop(mine);
         let name = unique_ns_name("t");
         assert!(

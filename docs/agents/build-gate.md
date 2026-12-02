@@ -30,23 +30,31 @@ CI run does not prove the privileged topology. Run them only through
 `NETNS_TWIN_TEST_TIMEOUT_SECONDS` because it waits out real sender timers). It runs every
 `tests/netns_*.rs` target, one test at a time: the harness names veth pairs after the
 process id, so two tests of one target would collide on `ip link add`. Only one gate runs
-at a time on a host (a second exits 2), and before any target it checks that it can start
+at a time on a host (a second exits 2), and it also exits 2 while a `netns-gate-*` scope of
+an earlier run still exists, because `sudo` closes the lock's file descriptor and a root
+process left behind would not keep it. Before any target it checks that it can start
 a systemd user scope and write that scope's `cgroup.kill` (otherwise it exits 2). Each
 target runs in its own `systemd-run --user --scope`. When a target fails, including when
 it exceeds its budget (`timeout --foreground` stops only `cargo`), the gate writes `1` to
 that scope's `cgroup.kill`, which kills every process left of the run, root ones under
 `sudo` included, with no process id read first and signalled later; it never writes any
 cgroup but the scope's own. Only once the scope is empty does it delete, with `sudo -n`,
-the namespaces the run's record file (named by `NETNS_GATE_RECORD`) marks `created`.
+the namespaces the run's record file (named by `NETNS_GATE_RECORD`) marks `created`, and
+the veth pairs it marks `link` that are still in the host namespace.
 Under the gate `Namespace::new` in `crates/network-sim/src/topology.rs` does not delete a
 same-name namespace first; it writes `pending <name>` before `ip netns add` and
 `created <name> <inode>` only once that add has succeeded, and `unique_ns_name`
 (`crates/network-sim/src/test_util.rs`) ends each name in `-<pid>-<n>` rather than
 `_<pid>_<n>`, a form no older or ungated harness run makes. Gates that share the lock file
 run one at a time, so no other harness run can take a name this run made, and deleting
-it by name cannot hit another harness run's namespace (a namespace someone names by hand
-in this form is not covered). So a name another run holds is never deleted, a name left `pending` is only reported, and a namespace whose inode in
-`/run/netns` no longer matches, because another took the name, is left alone. A namespace
+it by name cannot hit another harness run's namespace. Each namespace is checked (inode,
+processes) and deleted in one privileged call, but that call still deletes by name, so a
+namespace someone creates by hand under such a name in between is lost. `add_veth_link`
+likewise skips its pre-delete under the gate and records `link <name>` before `ip link
+add`, and `veth_names` (`crates/network-sim/src/harness.rs`) ends a gated pair's names in
+`-<n>`, so a pair a killed run left in the host namespace can be removed. A name another
+run holds is never deleted, a name left `pending` is only reported, and a namespace whose
+inode in `/run/netns` no longer matches, because another took the name, is left alone. A namespace
 that still has processes, or whose processes cannot be listed, is left in place and
 reported, since deleting its name would hide them. A cleanup step that fails is reported
 with the command to finish it by hand, and the gate still exits with the target's status
@@ -107,7 +115,8 @@ Typed workflow contracts run under `uv`: `scripts/release_workflow_contract_test
 `scripts/rust_cache_contract_test.py`, `scripts/workflow_authority_contract_test.py`,
 plus `scripts/release_version_contract_test.sh`, `scripts/deb_version_ordering_test.sh`,
 `scripts/netns_test_gate_contract_test.sh` (the netns gate against stub `cargo`,
-`timeout`, `ip` and `sudo`),
+`timeout`, `ip` and `sudo`, plus a case on the real systemd that runs without sudo and
+reports itself skipped where no systemd user scope can be killed),
 and `scripts/check-doc-refs.sh` (every `docs/` path named in this file and `README.md`
 must resolve).
 

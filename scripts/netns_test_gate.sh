@@ -69,12 +69,26 @@ LOCK_FILE="${NETNS_GATE_LOCK:-/tmp/netns-test-gate.lock}"
 
 # Namespaces are host-wide and the harness's names repeat across runs, so only
 # one gate runs at a time on a host: this shell holds the lock until it exits,
-# its cleanup included. Processes run under sudo do not keep it (sudo closes fd 5).
+# its cleanup included. Processes run under sudo do not keep it (sudo closes
+# fd 5), so a run that left some behind is found by its scope instead.
 exec 5>"${LOCK_FILE}"
 flock -n 5 || {
   echo "netns-test-gate: another netns gate, or a process one left, holds ${LOCK_FILE}" >&2
   exit 2
 }
+
+# Each target runs in a `netns-gate-*` scope, which exists while anything of the
+# run lives, root processes included. One still there is an earlier run that was
+# not cleaned up, and this one would race it for the same names.
+if ! leftover="$(systemctl --user list-units --plain --no-legend 'netns-gate-*.scope')"; then
+  echo "netns-test-gate: could not list the netns-gate scopes with systemctl --user" >&2
+  exit 2
+fi
+if [[ -n "${leftover}" ]]; then
+  echo "netns-test-gate: a scope of an earlier run still exists: $(awk '{print $1}' <<<"${leftover}" | tr '\n' ' ')" >&2
+  echo "netns-test-gate: stop it first: systemctl --user kill --signal=KILL <scope>" >&2
+  exit 2
+fi
 
 # Each target runs in its own systemd user scope, so after a failure one write
 # to that scope's cgroup.kill stops every process of the run, root or not and
@@ -90,7 +104,8 @@ systemd-run --user --scope --quiet --collect -- \
 
 # Each run also gets its own record file, named by NETNS_GATE_RECORD:
 # Namespace::new (crates/network-sim/src/topology.rs) writes `pending <name>`
-# to it before `ip netns add` and `created <name>` once that add has succeeded.
+# to it before `ip netns add` and `created <name> <inode>` once that add has
+# succeeded; add_veth_link writes `link <name>` before `ip link add`.
 RUN_DIR="$(mktemp -d)"
 trap 'rm -rf "${RUN_DIR}"' EXIT
 
@@ -106,12 +121,69 @@ wait_until_empty() {
   return 1
 }
 
+# Check and delete in one privileged call rather than three sudo round trips, so
+# the name has the least time to change hands: the namespace must still be the
+# one this run made (its inode), and empty. Status: 10 another namespace holds
+# the name, 11 processes run inside (printed), 12 they cannot be listed.
+remove_namespace() {
+  # shellcheck disable=SC2016  # it must expand in the privileged shell
+  sudo -n bash -c '
+    [[ "$(stat -c %i "/run/netns/$1")" == "$2" ]] || exit 10
+    pids="$(ip netns pids "$1")" || exit 12
+    [[ -z "${pids}" ]] || { echo "${pids}"; exit 11; }
+    ip netns delete "$1"
+  ' _ "$1" "$2"
+}
+
+# Removes each `<name> <inode>` namespace this run made that is still there.
+remove_created_namespaces() {
+  local listed out entry ns
+  # /run/netns can be root-only, and then a plain `ip netns list` prints nothing.
+  if ! listed="$(sudo -n ip netns list)"; then
+    warn "could not list namespaces; check these by hand: $*"
+    return
+  fi
+  listed="$(awk '{print $1}' <<<"${listed}")"
+  # Under the gate unique_ns_name (crates/network-sim/src/test_util.rs) ends a
+  # name in `-<pid>-<n>`, which no other harness run makes, and this gate holds
+  # the lock. The call still deletes by name, so a namespace someone creates by
+  # hand under such a name between its check and its delete is lost.
+  for entry in "$@"; do
+    ns="${entry%% *}"
+    # Already deleted by the run itself.
+    grep -qxF -- "${ns}" <<<"${listed}" || continue
+    out="$(remove_namespace "${ns}" "${entry#* }")"
+    case $? in
+      0) warn "removed namespace ${ns} left by this run" ;;
+      10) warn "${ns} is no longer the namespace this run created; left it" ;;
+      11) warn "${ns} still runs processes: $(tr '\n' ' ' <<<"${out}"); left it, check: sudo ip netns pids ${ns}" ;;
+      12) warn "could not list the processes in ${ns}; left it, check: sudo ip netns pids ${ns}" ;;
+      *) warn "could not remove namespace ${ns}; run: sudo ip netns delete ${ns}" ;;
+    esac
+  done
+}
+
+# A veth pair is made in the host namespace and then moved into its namespaces,
+# where it goes with them; a run killed in between leaves it here. Under the gate
+# its names end in `-<n>` (veth_names in crates/network-sim/src/harness.rs).
+remove_leftover_links() {
+  local link
+  for link in "$@"; do
+    ip link show "${link}" >/dev/null 2>&1 || continue
+    if sudo -n ip link del "${link}"; then
+      warn "removed veth ${link} left in the host namespace by this run"
+    else
+      warn "could not remove veth ${link}; run: sudo ip link del ${link}"
+    fi
+  done
+}
+
 # `timeout --foreground` stops only cargo, so a failed run can leave its test
 # process running, and the namespaces it made under sudo with whatever runs in
 # them. A step that fails is reported, and the remaining steps still run.
 clean_up_run() {
-  local record="$1" scope="$2.scope" cg listed out entry ns quiet=no
-  local -a created unconfirmed
+  local record="$1" scope="$2.scope" cg ns quiet=no
+  local -a created unconfirmed links
   if ! cg="$(systemctl --user show --property=ControlGroup --value "${scope}")"; then
     warn "could not look up ${scope}; check it with: systemctl --user status ${scope}"
   elif [[ -n "${cg}" && "${cg}" != */"${scope}" ]]; then
@@ -130,8 +202,10 @@ clean_up_run() {
     warn "${scope} still has processes: $(tr '\n' ' ' < "${CGROUP_ROOT}${cg}/cgroup.procs")"
   fi
   [[ -s "${record}" ]] || return 0
-  # `created <name> <inode>`, one per namespace this run made.
+  # `created <name> <inode>`, one per namespace this run made; `link <name>`,
+  # one per veth pair.
   mapfile -t created < <(awk '$1 == "created" {print $2 " " $3}' "${record}" | sort -u)
+  mapfile -t links < <(awk '$1 == "link" {print $2}' "${record}" | sort -u)
   # Pending but never created: the add failed (another run may hold that name)
   # or was cut short, so whose namespace it is cannot be told.
   mapfile -t unconfirmed < <(awk '$1 == "pending" {print $2}' "${record}" | sort -u \
@@ -139,46 +213,13 @@ clean_up_run() {
   for ns in "${unconfirmed[@]}"; do
     warn "this run never saw ${ns} created; if it is this run's, run: sudo ip netns delete ${ns}"
   done
-  [[ "${#created[@]}" -gt 0 ]] || return 0
+  [[ "${#created[@]}" -gt 0 || "${#links[@]}" -gt 0 ]] || return 0
   if [[ "${quiet}" != yes ]]; then
-    warn "the run's processes may still be running, so no namespace is removed; check: ${created[*]%% *}"
+    warn "the run's processes may still be running, so nothing is removed; check: ${created[*]%% *} ${links[*]}"
     return
   fi
-  # /run/netns can be root-only, and then a plain `ip netns list` prints nothing.
-  if ! listed="$(sudo -n ip netns list)"; then
-    warn "could not list namespaces; check these by hand: ${created[*]}"
-    return
-  fi
-  listed="$(awk '{print $1}' <<<"${listed}")"
-  # Under the gate unique_ns_name (crates/network-sim/src/test_util.rs) ends a
-  # name in `-<pid>-<n>`, which no run outside the gate makes, and this gate
-  # holds the lock: no other harness run can take one of these names between the
-  # checks below and the delete by name.
-  for entry in "${created[@]}"; do
-    ns="${entry%% *}"
-    # Already deleted by the run itself.
-    grep -qxF -- "${ns}" <<<"${listed}" || continue
-    # A namespace that took the name after this run's was deleted is not this run's.
-    if [[ "$(sudo -n stat -c %i "/run/netns/${ns}")" != "${entry#* }" ]]; then
-      warn "${ns} is no longer the namespace this run created; left it"
-      continue
-    fi
-    # Deleting a name with processes still inside would hide them, so a
-    # namespace is removed only once nothing runs in it.
-    if ! out="$(sudo -n ip netns pids "${ns}")"; then
-      warn "could not list the processes in ${ns}; left it, check: sudo ip netns pids ${ns}"
-      continue
-    fi
-    if [[ -n "${out}" ]]; then
-      warn "${ns} still runs processes: $(tr '\n' ' ' <<<"${out}"); left it, check: sudo ip netns pids ${ns}"
-      continue
-    fi
-    if sudo -n ip netns delete "${ns}"; then
-      warn "removed namespace ${ns} left by this run"
-    else
-      warn "could not remove namespace ${ns}; run: sudo ip netns delete ${ns}"
-    fi
-  done
+  [[ "${#created[@]}" -eq 0 ]] || remove_created_namespaces "${created[@]}"
+  remove_leftover_links "${links[@]}"
 }
 
 for TARGET in "${TARGETS[@]}"; do

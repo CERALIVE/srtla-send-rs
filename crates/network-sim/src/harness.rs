@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::impairment::{ImpairmentConfig, apply_impairment};
-use crate::test_util::unique_ns_name;
+use crate::test_util::{gated, unique_ns_name};
 use crate::topology::Namespace;
 
 // ---------------------------------------------------------------------------
@@ -609,20 +609,7 @@ impl SrtlaTestTopology {
             let subnet = i + 1;
             let s_ip = format!("10.10.{subnet}.1");
             let r_ip = format!("10.10.{subnet}.2");
-            let s_iface = format!("vs{pid:x}_{i}");
-            let r_iface = format!("vr{pid:x}_{i}");
-
-            // Truncate to 15 chars (Linux netdev limit)
-            let s_iface = if s_iface.len() > 15 {
-                s_iface[..15].to_string()
-            } else {
-                s_iface
-            };
-            let r_iface = if r_iface.len() > 15 {
-                r_iface[..15].to_string()
-            } else {
-                r_iface
-            };
+            let (s_iface, r_iface) = veth_names(pid, i, gated());
 
             sender_ns.add_veth_link(
                 &receiver_ns,
@@ -1720,5 +1707,41 @@ mod pcap_tests {
         assert!(srt_data_seqs_from_pcap(&nanos).is_err());
         assert!(srt_data_seqs_from_pcap(&global_header(le, 113)).is_err());
         assert!(srt_data_seqs_from_pcap(&[0u8; 10]).is_err());
+    }
+}
+
+/// The veth pair's names for link `i`, cut to 15 chars (the Linux netdev limit).
+/// Under the gate they end in `-<i>` instead of `_<i>`, a form only a gated run
+/// makes, so the gate can remove a pair a killed run left in the host namespace
+/// without touching another harness run's.
+fn veth_names(pid: u32, i: usize, gated: bool) -> (String, String) {
+    let sep = if gated { '-' } else { '_' };
+    let cut = |name: String| name.chars().take(15).collect::<String>();
+    (
+        cut(format!("vs{pid:x}{sep}{i}")),
+        cut(format!("vr{pid:x}{sep}{i}")),
+    )
+}
+
+#[cfg(test)]
+mod veth_name_tests {
+    use super::veth_names;
+
+    #[test]
+    fn a_gated_pair_never_shares_a_name_with_an_ungated_one() {
+        for (pid, i) in [(0, 0), (0x1a2b, 3), (0xfffe, 12)] {
+            let (gs, gr) = veth_names(pid, i, true);
+            let (us, ur) = veth_names(pid, i, false);
+            assert_eq!(
+                (gs.as_str(), gr.as_str()),
+                (&*format!("vs{pid:x}-{i}"), &*format!("vr{pid:x}-{i}"))
+            );
+            assert_eq!(
+                (us.as_str(), ur.as_str()),
+                (&*format!("vs{pid:x}_{i}"), &*format!("vr{pid:x}_{i}"))
+            );
+            assert!(gs != us && gr != ur);
+            assert!(gs.len() <= 15 && gr.len() <= 15);
+        }
     }
 }
