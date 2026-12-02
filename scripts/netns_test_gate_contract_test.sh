@@ -187,6 +187,8 @@ EOF
 # failed because another actor holds that name, another actor has replaced vs-1-4
 # since (another ifindex), and vs-1-5 and basic_u were recorded without any identity
 # at all, while the host has them without one either: empty must not equal empty.
+# The privileged lookups of vs-1-6 and basic_v print the recorded identity and then
+# fail: that is not an answer to delete on.
 cat > "${TSTUB}/netns_basic-0123456789abcdef" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' 'pending basic_r_1_1' 'created basic_r_1_1 101' 'pending basic_s-1-0' \
@@ -196,9 +198,9 @@ printf '%s\n' 'pending basic_r_1_1' 'created basic_r_1_1 101' 'pending basic_s-1
   'linkpending vs-1-0' 'link vs-1-0 10' 'linkpending vs-1-1' 'link vs-1-1 11' \
   'linkpending vs-1-10' 'link vs-1-10 110' 'linkpending vs-1-3' 'linkpending vs-1-4' \
   'link vs-1-4 41' 'linkpending vs-1-5' 'link vs-1-5 ' 'pending basic_u' 'created basic_u ' \
-  >> "${NETNS_GATE_RECORD}"
+  'linkpending vs-1-6' 'link vs-1-6 61' 'pending basic_v' 'created basic_v 107' >> "${NETNS_GATE_RECORD}"
 printf '%s\n' 'basic_r_1_1 101' 'basic_s-1-0 100' 'basic_t_1_4 104' 'basic_q_1_5 999' \
-  'basic_e-1-6 106' basic_u >> "${TSTUB}/netns"
+  'basic_e-1-6 106' basic_u 'basic_v 107' >> "${TSTUB}/netns"
 echo 'vs-1-0 10' >> "${TSTUB}/links"
 sleep infinity &
 printf '%s\n' "$$" "$!" >> "${FAKE_SCOPE}/cgroup.procs"
@@ -210,7 +212,8 @@ EOF
 cat > "${TSTUB}/bin/ip" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${TSTUB}/ip.calls"
-[[ "$1" != -o ]] || shift
+o=""
+[[ "$1" != -o ]] || { o=1; shift; }
 case "$1 $2" in
   "netns list")
     # As on a host whose /run/netns is root-only: listed only through sudo.
@@ -224,7 +227,11 @@ case "$1 $2" in
     awk -v name="$3" '$1 != name' "${TSTUB}/netns" > "${TSTUB}/netns.next"
     mv "${TSTUB}/netns.next" "${TSTUB}/netns"
     ;;
-  "link show") awk -v n="$3" '$1 == n {print $2 ": " n "@peer: <UP>"; f = 1} END {exit !f}' "${TSTUB}/links" ;;
+  "link show")
+    awk -v n="$3" '$1 == n {print $2 ": " n "@peer: <UP>"; f = 1} END {exit !f}' "${TSTUB}/links" || exit 1
+    # The privileged lookup fails after printing, as a half-failed query could.
+    [[ -z "${o}" || "$3" != "${FAKE_O_SHOW_FAILS:-}" ]]
+    ;;
   "link del")
     awk -v n="$3" '$1 != n' "${TSTUB}/links" > "${TSTUB}/links.next"
     mv "${TSTUB}/links.next" "${TSTUB}/links"
@@ -236,6 +243,7 @@ cat > "${TSTUB}/bin/stat" <<'EOF'
 #!/usr/bin/env bash
 [[ "$1 $2" == "-c %i" ]] || exit 1
 awk -v name="${3##*/}" '$1 == name {print $2}' "${TSTUB}/netns"
+[[ "${3##*/}" != "${FAKE_STAT_FAILS:-}" ]]
 EOF
 cat > "${TSTUB}/bin/sudo" <<'EOF'
 #!/usr/bin/env bash
@@ -274,7 +282,7 @@ run_failed_gate() {
   printf 'basic_s_1_3 103\n' > "${TSTUB}/netns"
   # Another run's veth pair, the one a failed add collided with, and the one that
   # replaced vs-1-4.
-  printf 'vs-1-2 12\nvs-1-3 13\nvs-1-4 42\nvs-1-5\n' > "${TSTUB}/links"
+  printf 'vs-1-2 12\nvs-1-3 13\nvs-1-4 42\nvs-1-5\nvs-1-6 61\n' > "${TSTUB}/links"
   rm -rf "${TSTUB}/"{sudo.calls,ip.calls,timeout.calls,systemd-run.calls,ready,alive} \
     "${TSTUB}/pids."* "${TSTUB}/cgroup/run/"*
   mkfifo "${TSTUB}/ready" "${TSTUB}/alive"
@@ -287,6 +295,7 @@ run_failed_gate() {
   # in place and go on to the next.
   PATH="${TSTUB}/bin:${PATH}" FAKE_STATUS="$1" FAKE_CGROUP="${2:-}" FAKE_KILL_FAILS="${3:-}" \
     FAKE_PIDS_FAIL=basic_r_1_1 NETNS_GATE_CGROUP_ROOT="${TSTUB}/cgroup" LC_ALL="${TEST_LOCALE}" \
+    FAKE_O_SHOW_FAILS=vs-1-6 FAKE_STAT_FAILS=basic_v \
     bash "${REPO_ROOT}/scripts/netns_test_gate.sh" --only netns_basic \
     9>"${TSTUB}/alive" >/dev/null 2>"${TSTUB}/gate.err"
   STATUS=$?
@@ -302,11 +311,11 @@ check_failed_run() {
   run_failed_gate "$1"
   [[ "${STATUS}" -eq "$1" ]] || fail "the gate exited ${STATUS}, expected $1"
   wait "${READER}" || fail "a process of the failed run is still running"
-  [[ "$(namespaces_left)" == "basic_s_1_3 basic_r_1_1 basic_t_1_4 basic_q_1_5 basic_u " ]] \
+  [[ "$(namespaces_left)" == "basic_s_1_3 basic_r_1_1 basic_t_1_4 basic_q_1_5 basic_u basic_v " ]] \
     || fail "the namespaces left are: $(namespaces_left)"
   ! grep -E -- 'basic_s_1_3|basic_g_1_2' "${TSTUB}/sudo.calls" >&2 \
     || fail "the gate ran the calls above on a namespace this run did not make"
-  [[ "$(awk '{printf "%s ", $1}' "${TSTUB}/links")" == "vs-1-2 vs-1-3 vs-1-4 vs-1-5 " ]] \
+  [[ "$(awk '{printf "%s ", $1}' "${TSTUB}/links")" == "vs-1-2 vs-1-3 vs-1-4 vs-1-5 vs-1-6 " ]] \
     || fail "the veth pairs left are: $(awk '{printf "%s ", $1}' "${TSTUB}/links")"
   ! grep -q -- 'vs-1-1' "${TSTUB}/gate.err" \
     || fail "the gate reported a veth pair that had gone with its namespace"

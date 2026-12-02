@@ -132,7 +132,7 @@ remove_namespace() {
   # shellcheck disable=SC2016  # it must expand in the privileged shell
   sudo -n bash -c '
     [[ "$2" =~ ^[0-9]+$ ]] || exit 10
-    ino="$(stat -c %i "/run/netns/$1")"
+    ino="$(stat -c %i "/run/netns/$1")" || exit 10
     [[ -n "${ino}" && "${ino}" == "$2" ]] || exit 10
     pids="$(ip netns pids "$1")" || exit 12
     [[ -z "${pids}" ]] || { echo "${pids}"; exit 11; }
@@ -175,7 +175,8 @@ remove_link() {
   # shellcheck disable=SC2016  # it must expand in the privileged shell
   sudo -n bash -c '
     [[ "$2" =~ ^[0-9]+$ ]] || exit 10
-    idx="$(ip -o link show "$1" | cut -d: -f1)"
+    idx="$(ip -o link show "$1")" || exit 10
+    idx="${idx%%:*}"
     [[ -n "${idx}" && "${idx}" == "$2" ]] || exit 10
     ip link del "$1"
   ' _ "$1" "$2"

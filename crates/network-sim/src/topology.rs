@@ -30,7 +30,8 @@ fn record_namespace(record: &Path, state: &str, entry: &str) -> Result<()> {
 /// An interface index the kernel's own allocation will not reach soon. Under the
 /// gate the run claims it with `ip link add ... index N`, so the identity it
 /// records belongs to that very creation: the add fails if the name or the index
-/// is taken, and a link that replaces the pair later cannot have this index.
+/// is taken, and a link that replaces the pair later does not get this index from
+/// the kernel's own allocation (an outside actor could still ask for it once free).
 fn next_veth_index() -> u32 {
     static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000;
