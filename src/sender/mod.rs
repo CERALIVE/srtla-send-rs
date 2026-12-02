@@ -194,8 +194,8 @@ pub async fn run_sender_with_config(
     let mut sigint = signal(SignalKind::interrupt())?;
     // A slow startup step (the IP-list read, the receiver lookup, the uplink
     // dials) must not hold SIGTERM/SIGINT past CeraUI's 10 s window: each step
-    // is raced against them. The dials yield after each uplink, so a signal
-    // waits for at most the uplink being set up.
+    // is raced against them. The dials yield after each uplink, so a signal the
+    // runtime has already seen is handled before the next uplink is set up.
     #[cfg(unix)]
     macro_rules! unless_shutdown {
         ($step:expr) => {
