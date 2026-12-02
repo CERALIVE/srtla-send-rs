@@ -183,8 +183,10 @@ EOF
 # also holds a process that is not part of this run, and basic_q_1_5 has since
 # been deleted and taken again by another namespace (another inode). Of its two
 # veth pairs, vs-1-0 is still in the host namespace and vs-1-1 went with a
-# namespace. Its add of vs-1-3 failed because another actor holds that name, and
-# another actor has replaced vs-1-4 since (another ifindex).
+# namespace, as did vs-1-10, whose name has vs-1-1 as a prefix. Its add of vs-1-3
+# failed because another actor holds that name, another actor has replaced vs-1-4
+# since (another ifindex), and vs-1-5 and basic_u were recorded without any identity
+# at all, while the host has them without one either: empty must not equal empty.
 cat > "${TSTUB}/netns_basic-0123456789abcdef" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' 'pending basic_r_1_1' 'created basic_r_1_1 101' 'pending basic_s-1-0' \
@@ -192,9 +194,11 @@ printf '%s\n' 'pending basic_r_1_1' 'created basic_r_1_1 101' 'pending basic_s-1
   'pending basic_q_1_5' 'created basic_q_1_5 105' 'pending basic_e-1-6' \
   'created basic_e-1-6 106' 'pending basic_g_1_2' 'pending basic_s_1_3' \
   'linkpending vs-1-0' 'link vs-1-0 10' 'linkpending vs-1-1' 'link vs-1-1 11' \
-  'linkpending vs-1-3' 'linkpending vs-1-4' 'link vs-1-4 41' >> "${NETNS_GATE_RECORD}"
+  'linkpending vs-1-10' 'link vs-1-10 110' 'linkpending vs-1-3' 'linkpending vs-1-4' \
+  'link vs-1-4 41' 'linkpending vs-1-5' 'link vs-1-5 ' 'pending basic_u' 'created basic_u ' \
+  >> "${NETNS_GATE_RECORD}"
 printf '%s\n' 'basic_r_1_1 101' 'basic_s-1-0 100' 'basic_t_1_4 104' 'basic_q_1_5 999' \
-  'basic_e-1-6 106' >> "${TSTUB}/netns"
+  'basic_e-1-6 106' basic_u >> "${TSTUB}/netns"
 echo 'vs-1-0 10' >> "${TSTUB}/links"
 sleep infinity &
 printf '%s\n' "$$" "$!" >> "${FAKE_SCOPE}/cgroup.procs"
@@ -270,7 +274,7 @@ run_failed_gate() {
   printf 'basic_s_1_3 103\n' > "${TSTUB}/netns"
   # Another run's veth pair, the one a failed add collided with, and the one that
   # replaced vs-1-4.
-  printf 'vs-1-2 12\nvs-1-3 13\nvs-1-4 42\n' > "${TSTUB}/links"
+  printf 'vs-1-2 12\nvs-1-3 13\nvs-1-4 42\nvs-1-5\n' > "${TSTUB}/links"
   rm -rf "${TSTUB}/"{sudo.calls,ip.calls,timeout.calls,systemd-run.calls,ready,alive} \
     "${TSTUB}/pids."* "${TSTUB}/cgroup/run/"*
   mkfifo "${TSTUB}/ready" "${TSTUB}/alive"
@@ -282,22 +286,27 @@ run_failed_gate() {
   # The process lookup in basic_r_1_1 fails: cleanup must leave that namespace
   # in place and go on to the next.
   PATH="${TSTUB}/bin:${PATH}" FAKE_STATUS="$1" FAKE_CGROUP="${2:-}" FAKE_KILL_FAILS="${3:-}" \
-    FAKE_PIDS_FAIL=basic_r_1_1 NETNS_GATE_CGROUP_ROOT="${TSTUB}/cgroup" \
+    FAKE_PIDS_FAIL=basic_r_1_1 NETNS_GATE_CGROUP_ROOT="${TSTUB}/cgroup" LC_ALL="${TEST_LOCALE}" \
     bash "${REPO_ROOT}/scripts/netns_test_gate.sh" --only netns_basic \
     9>"${TSTUB}/alive" >/dev/null 2>"${TSTUB}/gate.err"
   STATUS=$?
   set -e
 }
 
+# A UTF-8 locale where the host has one: it orders a name before its longer
+# sibling (vs-1-1, vs-1-10) differently from the C locale.
+TEST_LOCALE=C
+if locale -a 2>/dev/null | grep -qix 'en_US.utf-\?8'; then TEST_LOCALE=en_US.UTF-8; fi
+
 check_failed_run() {
   run_failed_gate "$1"
   [[ "${STATUS}" -eq "$1" ]] || fail "the gate exited ${STATUS}, expected $1"
   wait "${READER}" || fail "a process of the failed run is still running"
-  [[ "$(namespaces_left)" == "basic_s_1_3 basic_r_1_1 basic_t_1_4 basic_q_1_5 " ]] \
+  [[ "$(namespaces_left)" == "basic_s_1_3 basic_r_1_1 basic_t_1_4 basic_q_1_5 basic_u " ]] \
     || fail "the namespaces left are: $(namespaces_left)"
   ! grep -E -- 'basic_s_1_3|basic_g_1_2' "${TSTUB}/sudo.calls" >&2 \
     || fail "the gate ran the calls above on a namespace this run did not make"
-  [[ "$(awk '{printf "%s ", $1}' "${TSTUB}/links")" == "vs-1-2 vs-1-3 vs-1-4 " ]] \
+  [[ "$(awk '{printf "%s ", $1}' "${TSTUB}/links")" == "vs-1-2 vs-1-3 vs-1-4 vs-1-5 " ]] \
     || fail "the veth pairs left are: $(awk '{printf "%s ", $1}' "${TSTUB}/links")"
   ! grep -q -- 'vs-1-1' "${TSTUB}/gate.err" \
     || fail "the gate reported a veth pair that had gone with its namespace"

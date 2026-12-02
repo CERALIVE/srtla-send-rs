@@ -125,12 +125,15 @@ wait_until_empty() {
 
 # Check and delete in one privileged call rather than three sudo round trips, so
 # the name has the least time to change hands: the namespace must still be the
-# one this run made (its inode), and empty. Status: 10 another namespace holds
-# the name, 11 processes run inside (printed), 12 they cannot be listed.
+# one this run made (its inode, which must have been recorded), and empty.
+# Status: 10 another namespace holds the name or no inode was recorded, 11
+# processes run inside (printed), 12 they cannot be listed.
 remove_namespace() {
   # shellcheck disable=SC2016  # it must expand in the privileged shell
   sudo -n bash -c '
-    [[ "$(stat -c %i "/run/netns/$1")" == "$2" ]] || exit 10
+    [[ "$2" =~ ^[0-9]+$ ]] || exit 10
+    ino="$(stat -c %i "/run/netns/$1")"
+    [[ -n "${ino}" && "${ino}" == "$2" ]] || exit 10
     pids="$(ip netns pids "$1")" || exit 12
     [[ -z "${pids}" ]] || { echo "${pids}"; exit 11; }
     ip netns delete "$1"
@@ -157,7 +160,7 @@ remove_created_namespaces() {
     out="$(remove_namespace "${ns}" "${entry#* }")"
     case $? in
       0) warn "removed namespace ${ns} left by this run" ;;
-      10) warn "${ns} is no longer the namespace this run created; left it" ;;
+      10) warn "${ns} is not provably the namespace this run created; left it" ;;
       11) warn "${ns} still runs processes: $(tr '\n' ' ' <<<"${out}"); left it, check: sudo ip netns pids ${ns}" ;;
       12) warn "could not list the processes in ${ns}; left it, check: sudo ip netns pids ${ns}" ;;
       *) warn "could not remove namespace ${ns}; run: sudo ip netns delete ${ns}" ;;
@@ -166,11 +169,14 @@ remove_created_namespaces() {
 }
 
 # Deletes a veth pair in one privileged call, if it still has the ifindex this
-# run recorded when its add succeeded; status 10 means another link holds the name.
+# run asked for when it created it (add_veth_link passes `index N`); status 10
+# means another link holds the name, or no ifindex was recorded.
 remove_link() {
   # shellcheck disable=SC2016  # it must expand in the privileged shell
   sudo -n bash -c '
-    [[ "$(ip -o link show "$1" | cut -d: -f1)" == "$2" ]] || exit 10
+    [[ "$2" =~ ^[0-9]+$ ]] || exit 10
+    idx="$(ip -o link show "$1" | cut -d: -f1)"
+    [[ -n "${idx}" && "${idx}" == "$2" ]] || exit 10
     ip link del "$1"
   ' _ "$1" "$2"
 }
@@ -187,7 +193,7 @@ remove_leftover_links() {
     remove_link "${link}" "${entry#* }"
     case $? in
       0) warn "removed veth ${link} left in the host namespace by this run" ;;
-      10) warn "${link} is no longer the veth pair this run created; left it" ;;
+      10) warn "${link} is not provably the veth pair this run created; left it" ;;
       *) warn "could not remove veth ${link}; run: sudo ip link del ${link}" ;;
     esac
   done
@@ -219,17 +225,19 @@ clean_up_run() {
   [[ -s "${record}" ]] || return 0
   # `created <name> <inode>`, one per namespace this run made; `link <name>`,
   # one per veth pair.
-  mapfile -t created < <(awk '$1 == "created" {print $2 " " $3}' "${record}" | sort -u)
-  mapfile -t links < <(awk '$1 == "link" {print $2 " " $3}' "${record}" | sort -u)
+  # Sorted and compared in the C locale: comm needs both lists in one order, and
+  # another locale can order a name before its own longer sibling differently.
+  mapfile -t created < <(awk '$1 == "created" {print $2 " " $3}' "${record}" | LC_ALL=C sort -u)
+  mapfile -t links < <(awk '$1 == "link" {print $2 " " $3}' "${record}" | LC_ALL=C sort -u)
   # Pending but never created: the add failed (another run may hold that name)
   # or was cut short, so whose namespace it is cannot be told.
-  mapfile -t unconfirmed < <(awk '$1 == "pending" {print $2}' "${record}" | sort -u \
-    | comm -23 - <(printf '%s\n' "${created[@]%% *}"))
+  mapfile -t unconfirmed < <(awk '$1 == "pending" {print $2}' "${record}" | LC_ALL=C sort -u \
+    | LC_ALL=C comm -23 - <(printf '%s\n' "${created[@]%% *}" | LC_ALL=C sort -u))
   for ns in "${unconfirmed[@]}"; do
     warn "this run never saw ${ns} created; if it is this run's, run: sudo ip netns delete ${ns}"
   done
-  mapfile -t unconfirmed_links < <(awk '$1 == "linkpending" {print $2}' "${record}" | sort -u \
-    | comm -23 - <(printf '%s\n' "${links[@]%% *}"))
+  mapfile -t unconfirmed_links < <(awk '$1 == "linkpending" {print $2}' "${record}" | LC_ALL=C sort -u \
+    | LC_ALL=C comm -23 - <(printf '%s\n' "${links[@]%% *}" | LC_ALL=C sort -u))
   for ns in "${unconfirmed_links[@]}"; do
     warn "this run never saw veth ${ns} created; if it is this run's, run: sudo ip link del ${ns}"
   done

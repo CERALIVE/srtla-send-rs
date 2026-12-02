@@ -51,11 +51,15 @@ it by name cannot hit another harness run's namespace. Each namespace is checked
 processes) and deleted in one privileged call, but that call still deletes by name, so a
 namespace someone creates by hand under such a name in between is lost. `add_veth_link`
 likewise skips its pre-delete under the gate, records `linkpending <name>` before `ip link
-add` and `link <name> <ifindex>` only once that add has succeeded, and `veth_names`
+add`, and asks for the ifindex itself (`ip link add ... index N`), so the `link <name>
+<ifindex>` it records after the add succeeded belongs to that creation; `veth_names`
 (`crates/network-sim/src/harness.rs`) ends a gated pair's names in `-<n>`. A pair a killed
 run left in the host namespace is removed only if it still has the recorded ifindex, in
 one privileged call; a name left `linkpending`, such as one another actor already held
-when the add failed, is only reported. A name another
+when the add failed, is only reported. A recorded inode or ifindex that is missing or not
+a number never authorizes a delete. Two residuals remain: a namespace's inode is read
+right after its add, so a hand-made replacement in that gap would be recorded as this
+run's, and both deletes still go by name after their check. A name another
 run holds is never deleted, a name left `pending` is only reported, and a namespace whose
 inode in `/run/netns` no longer matches, because another took the name, is left alone. A namespace
 that still has processes, or whose processes cannot be listed, is left in place and
