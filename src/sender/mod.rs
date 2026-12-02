@@ -145,10 +145,13 @@ async fn until_shutdown<T>(
     sigterm: impl Future,
     sigint: impl Future,
 ) -> Result<T, &'static str> {
+    // `biased`: a signal that is already ready wins over a step that is too, so
+    // the dials never start another uplink once shutdown is waiting.
     tokio::select! {
-        value = step => Ok(value),
+        biased;
         _ = sigterm => Err("SIGTERM"),
         _ = sigint => Err("SIGINT"),
+        value = step => Ok(value),
     }
 }
 
@@ -999,6 +1002,12 @@ mod until_shutdown_tests {
     async fn a_stalled_step_loses_to_sigint() {
         let result = until_shutdown(pending::<()>(), pending::<()>(), ready(())).await;
         assert_eq!(result, Err("SIGINT"));
+    }
+
+    #[tokio::test]
+    async fn a_ready_signal_wins_over_a_ready_step() {
+        let result = until_shutdown(ready(7), ready(()), pending::<()>()).await;
+        assert_eq!(result, Err("SIGTERM"));
     }
 
     #[tokio::test]

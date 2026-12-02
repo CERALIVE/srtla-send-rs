@@ -184,7 +184,7 @@
   IP-list read (on the blocking pool) or the receiver lookup to finish; at exit such a
   blocked read or lookup gets `BLOCKING_SHUTDOWN_GRACE` (1 s, `src/main.rs`). Each
   uplink's local socket setup does not wait on the network, and the dial loop yields after
-  each uplink, so a signal during the dials waits for at most the uplink being set up. A
+  each uplink, so a signal that arrives during the dials is handled before the next uplink is set up. A
   `SIGHUP` becomes a reload once the main loop runs. Once "listening for SRT" is logged,
   signals are safe to send. `tests/signal_shutdown.rs`.
 - **Clean shutdown (`SIGTERM`/`SIGINT`)** exits `0` well inside CeraUI's 10 s SIGKILL

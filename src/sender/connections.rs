@@ -1005,6 +1005,64 @@ mod tests {
         assert_eq!(bound.load(Ordering::SeqCst), 3);
     }
 
+    /// Shutdown becomes ready right after the first uplink's bind. The dial
+    /// must stop before the second bind, which is what "at most the uplink being
+    /// set up" means: the race gives the signal priority, and the loop yields so
+    /// that it gets to run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shutdown_ready_after_one_bind_stops_the_dial_before_the_next() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::sync::Notify;
+
+        struct NotifyingBinder {
+            bound: Arc<AtomicUsize>,
+            first_bound: Arc<Notify>,
+        }
+        impl UplinkBinder for NotifyingBinder {
+            fn bind(&self, sock: &socket2::Socket, _ip: IpAddr) -> anyhow::Result<()> {
+                crate::net::SourceIpBinder.bind(sock, IpAddr::from([127, 0, 0, 1]))?;
+                self.bound.fetch_add(1, Ordering::SeqCst);
+                self.first_bound.notify_one();
+                Ok(())
+            }
+        }
+
+        let bound = Arc::new(AtomicUsize::new(0));
+        let first_bound = Arc::new(Notify::new());
+        let binder: Arc<dyn UplinkBinder> = Arc::new(NotifyingBinder {
+            bound: bound.clone(),
+            first_bound: first_bound.clone(),
+        });
+        let sources = ["127.0.0.1", "127.0.0.2", "127.0.0.3"].map(|s| s.parse::<IpAddr>().unwrap());
+        let answers = [SocketAddr::from(([127, 0, 0, 1], 9000))];
+        let mut io = ConnIoMap::new();
+        let dial = create_connections_from_ips(
+            &sources,
+            &[],
+            &answers,
+            "127.0.0.1",
+            9000,
+            &binder,
+            &mut io,
+        );
+
+        let result = crate::sender::until_shutdown(
+            dial,
+            first_bound.notified(),
+            std::future::pending::<()>(),
+        )
+        .await;
+
+        assert!(matches!(result, Err("SIGTERM")), "shutdown must win");
+        assert_eq!(
+            bound.load(Ordering::SeqCst),
+            1,
+            "no second bind after shutdown was ready"
+        );
+    }
+
     #[tokio::test]
     async fn startup_dials_only_sources_the_receiver_has_a_family_for() {
         use crate::net::SourceIpBinder;
