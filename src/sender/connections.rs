@@ -1006,9 +1006,9 @@ mod tests {
     }
 
     /// Shutdown becomes ready right after the first uplink's bind. The dial
-    /// must stop before the second bind, which is what "at most the uplink being
-    /// set up" means: the race gives the signal priority, and the loop yields so
-    /// that it gets to run.
+    /// must stop before the second bind: the loop yields after each uplink so the
+    /// race gets a turn between binds. That a ready signal beats a ready step is
+    /// proven by `a_ready_signal_wins_over_a_ready_step` in `sender/mod.rs`.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_shutdown_ready_after_one_bind_stops_the_dial_before_the_next() {
