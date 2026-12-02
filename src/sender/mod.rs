@@ -136,6 +136,25 @@ impl Drop for ShutdownHooks {
     }
 }
 
+/// Run `step` unless `sigterm` or `sigint` completes first, and name which one
+/// did. Takes the signals as plain futures so a stalled step can be tested
+/// without sending a real signal.
+#[cfg(unix)]
+async fn until_shutdown<T>(
+    step: impl Future<Output = T>,
+    sigterm: impl Future,
+    sigint: impl Future,
+) -> Result<T, &'static str> {
+    // `biased`: a signal that is already ready wins over a step that is too, so
+    // the dials never start another uplink once shutdown is waiting.
+    tokio::select! {
+        biased;
+        _ = sigterm => Err("SIGTERM"),
+        _ = sigint => Err("SIGINT"),
+        value = step => Ok(value),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_sender_with_config(
     local_srt_port: u16,
@@ -173,21 +192,17 @@ pub async fn run_sender_with_config(
     let mut sigterm = signal(SignalKind::terminate())?;
     #[cfg(unix)]
     let mut sigint = signal(SignalKind::interrupt())?;
-    // A slow startup step (the IP-list read, the receiver lookup) must not hold
-    // SIGTERM/SIGINT past CeraUI's 10 s window: each step is raced against
-    // them. The uplinks' local socket setup does not yield, so it finishes first.
+    // A slow startup step (the IP-list read, the receiver lookup, the uplink
+    // dials) must not hold SIGTERM/SIGINT past CeraUI's 10 s window: each step
+    // is raced against them. The dials yield after each uplink, so a signal the
+    // runtime has already seen is handled before the next uplink is set up.
     #[cfg(unix)]
     macro_rules! unless_shutdown {
         ($step:expr) => {
-            tokio::select! {
-                value = $step => value,
-                _ = sigterm.recv() => {
-                    info!("received SIGTERM during startup - shutting down");
-                    on_shutdown.run();
-                    return Ok(());
-                }
-                _ = sigint.recv() => {
-                    info!("received SIGINT during startup - shutting down");
+            match until_shutdown($step, sigterm.recv(), sigint.recv()).await {
+                Ok(value) => value,
+                Err(signal) => {
+                    info!("received {signal} during startup - shutting down");
                     on_shutdown.run();
                     return Ok(());
                 }
@@ -966,5 +981,38 @@ mod shutdown_hook_tests {
             1,
             "an explicit run drains the set, so Drop must not run the hook again"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod until_shutdown_tests {
+    use std::future::{pending, ready};
+
+    use super::until_shutdown;
+
+    /// `pending` stands for any step that never finishes, a stalled DNS lookup
+    /// included: the signal must win.
+    #[tokio::test]
+    async fn a_stalled_step_loses_to_sigterm() {
+        let result = until_shutdown(pending::<()>(), ready(()), pending::<()>()).await;
+        assert_eq!(result, Err("SIGTERM"));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_step_loses_to_sigint() {
+        let result = until_shutdown(pending::<()>(), pending::<()>(), ready(())).await;
+        assert_eq!(result, Err("SIGINT"));
+    }
+
+    #[tokio::test]
+    async fn a_ready_signal_wins_over_a_ready_step() {
+        let result = until_shutdown(ready(7), ready(()), pending::<()>()).await;
+        assert_eq!(result, Err("SIGTERM"));
+    }
+
+    #[tokio::test]
+    async fn a_finished_step_is_returned_when_no_signal_arrives() {
+        let result = until_shutdown(ready(7), pending::<()>(), pending::<()>()).await;
+        assert_eq!(result, Ok(7));
     }
 }
