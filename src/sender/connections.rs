@@ -399,9 +399,12 @@ pub async fn create_connections_from_links(
         binder,
         conn_io,
     )
+    .await
 }
 
-fn dial_connections(
+/// Each uplink's socket setup is synchronous, so a shutdown signal can only be
+/// seen between uplinks; the loop gives the runtime a turn after each one.
+async fn dial_connections(
     links: &[UplinkSpec],
     answers: &[SocketAddr],
     receiver_host: &str,
@@ -418,6 +421,7 @@ fn dial_connections(
             Ok(opened) => connections.push(publish_uplink(opened, conn_io)),
             Err(error) => warn!("{error:#}"),
         }
+        tokio::task::yield_now().await;
     }
     connections
 }
@@ -950,6 +954,55 @@ mod tests {
             assert_eq!(remote_via(&connections, &conn_io, ip), Some(bond_remote()));
         }
         assert_eq!(resolver.calls(), 1);
+    }
+
+    /// A shutdown signal is only seen between polls, so the dial loop must give
+    /// the runtime a turn after each uplink instead of finishing them in one go.
+    #[tokio::test]
+    async fn the_dial_loop_yields_after_each_uplink() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        /// Binds every source to 127.0.0.1 (the only loopback address macOS
+        /// answers on) and counts the binds.
+        struct CountingBinder(Arc<AtomicUsize>);
+        impl UplinkBinder for CountingBinder {
+            fn bind(&self, sock: &socket2::Socket, _ip: IpAddr) -> anyhow::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::net::SourceIpBinder.bind(sock, IpAddr::from([127, 0, 0, 1]))
+            }
+        }
+
+        let bound = Arc::new(AtomicUsize::new(0));
+        let binder: Arc<dyn UplinkBinder> = Arc::new(CountingBinder(bound.clone()));
+        let sources = ["127.0.0.1", "127.0.0.2", "127.0.0.3"].map(|s| s.parse::<IpAddr>().unwrap());
+        let answers = [SocketAddr::from(([127, 0, 0, 1], 9000))];
+        let mut io = ConnIoMap::new();
+        let dial = create_connections_from_ips(
+            &sources,
+            &[],
+            &answers,
+            "127.0.0.1",
+            9000,
+            &binder,
+            &mut io,
+        );
+        let mut dial = std::pin::pin!(dial);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(
+            dial.as_mut().poll(&mut cx).is_pending(),
+            "the first poll must stop after one uplink, not dial all three"
+        );
+        assert_eq!(bound.load(Ordering::SeqCst), 1);
+        let connections = (0..10)
+            .find_map(|_| match dial.as_mut().poll(&mut cx) {
+                Poll::Ready(connections) => Some(connections),
+                Poll::Pending => None,
+            })
+            .expect("the dial finishes once polled again");
+        assert_eq!(connections.len(), 3);
+        assert_eq!(bound.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
