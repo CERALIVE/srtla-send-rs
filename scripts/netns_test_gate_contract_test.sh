@@ -182,17 +182,20 @@ EOF
 # that name, a process of its own inside basic_s-1-0, and itself. basic_t_1_4
 # also holds a process that is not part of this run, and basic_q_1_5 has since
 # been deleted and taken again by another namespace (another inode). Of its two
-# veth pairs, vs-1-0 is still in the host namespace and vs-1-1 went with a namespace.
+# veth pairs, vs-1-0 is still in the host namespace and vs-1-1 went with a
+# namespace. Its add of vs-1-3 failed because another actor holds that name, and
+# another actor has replaced vs-1-4 since (another ifindex).
 cat > "${TSTUB}/netns_basic-0123456789abcdef" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' 'pending basic_r_1_1' 'created basic_r_1_1 101' 'pending basic_s-1-0' \
   'created basic_s-1-0 100' 'pending basic_t_1_4' 'created basic_t_1_4 104' \
   'pending basic_q_1_5' 'created basic_q_1_5 105' 'pending basic_e-1-6' \
   'created basic_e-1-6 106' 'pending basic_g_1_2' 'pending basic_s_1_3' \
-  'link vs-1-0' 'link vs-1-1' >> "${NETNS_GATE_RECORD}"
+  'linkpending vs-1-0' 'link vs-1-0 10' 'linkpending vs-1-1' 'link vs-1-1 11' \
+  'linkpending vs-1-3' 'linkpending vs-1-4' 'link vs-1-4 41' >> "${NETNS_GATE_RECORD}"
 printf '%s\n' 'basic_r_1_1 101' 'basic_s-1-0 100' 'basic_t_1_4 104' 'basic_q_1_5 999' \
   'basic_e-1-6 106' >> "${TSTUB}/netns"
-echo vs-1-0 >> "${TSTUB}/links"
+echo 'vs-1-0 10' >> "${TSTUB}/links"
 sleep infinity &
 printf '%s\n' "$$" "$!" >> "${FAKE_SCOPE}/cgroup.procs"
 echo "$!" > "${TSTUB}/pids.basic_s-1-0"
@@ -203,6 +206,7 @@ EOF
 cat > "${TSTUB}/bin/ip" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${TSTUB}/ip.calls"
+[[ "$1" != -o ]] || shift
 case "$1 $2" in
   "netns list")
     # As on a host whose /run/netns is root-only: listed only through sudo.
@@ -216,9 +220,9 @@ case "$1 $2" in
     awk -v name="$3" '$1 != name' "${TSTUB}/netns" > "${TSTUB}/netns.next"
     mv "${TSTUB}/netns.next" "${TSTUB}/netns"
     ;;
-  "link show") grep -qxF -- "$3" "${TSTUB}/links" ;;
+  "link show") awk -v n="$3" '$1 == n {print $2 ": " n "@peer: <UP>"; f = 1} END {exit !f}' "${TSTUB}/links" ;;
   "link del")
-    { grep -vxF -- "$3" "${TSTUB}/links" || true; } > "${TSTUB}/links.next"
+    awk -v n="$3" '$1 != n' "${TSTUB}/links" > "${TSTUB}/links.next"
     mv "${TSTUB}/links.next" "${TSTUB}/links"
     ;;
   *) exit 1 ;;
@@ -236,7 +240,6 @@ printf '%s\n' "$*" >> "${TSTUB}/sudo.calls"
 shift
 case "$1 $2 $3" in
   "ip netns list") FAKE_ROOT=1 exec ip netns list ;;
-  "ip link del") exec "$@" ;;
   bash\ -c\ *) exec "$@" ;;
   *) exit 1 ;;
 esac
@@ -265,8 +268,9 @@ export OTHER_PID=$!
 run_failed_gate() {
   # Another run's namespace, with exactly the name this run's add failed on.
   printf 'basic_s_1_3 103\n' > "${TSTUB}/netns"
-  # Another run's veth pair.
-  printf 'vs-1-2\n' > "${TSTUB}/links"
+  # Another run's veth pair, the one a failed add collided with, and the one that
+  # replaced vs-1-4.
+  printf 'vs-1-2 12\nvs-1-3 13\nvs-1-4 42\n' > "${TSTUB}/links"
   rm -rf "${TSTUB}/"{sudo.calls,ip.calls,timeout.calls,systemd-run.calls,ready,alive} \
     "${TSTUB}/pids."* "${TSTUB}/cgroup/run/"*
   mkfifo "${TSTUB}/ready" "${TSTUB}/alive"
@@ -293,10 +297,12 @@ check_failed_run() {
     || fail "the namespaces left are: $(namespaces_left)"
   ! grep -E -- 'basic_s_1_3|basic_g_1_2' "${TSTUB}/sudo.calls" >&2 \
     || fail "the gate ran the calls above on a namespace this run did not make"
-  [[ "$(tr '\n' ' ' < "${TSTUB}/links")" == "vs-1-2 " ]] \
-    || fail "the veth pairs left are: $(tr '\n' ' ' < "${TSTUB}/links")"
-  ! grep -qxF 'link del vs-1-1' "${TSTUB}/ip.calls" \
-    || fail "the gate removed a veth pair that was no longer in the host namespace"
+  [[ "$(awk '{printf "%s ", $1}' "${TSTUB}/links")" == "vs-1-2 vs-1-3 vs-1-4 " ]] \
+    || fail "the veth pairs left are: $(awk '{printf "%s ", $1}' "${TSTUB}/links")"
+  ! grep -q -- 'vs-1-1' "${TSTUB}/gate.err" \
+    || fail "the gate reported a veth pair that had gone with its namespace"
+  ! grep -E -- '^link del (vs-1-1|vs-1-3|vs-1-4)$' "${TSTUB}/ip.calls" >&2 \
+    || fail "the gate removed a veth pair that was gone, never seen created, or no longer this run's"
   ! grep -E -- '^-n kill' "${TSTUB}/sudo.calls" >&2 \
     || fail "the gate signalled the processes above by id"
   grep -qE -- '^--user --scope --quiet --collect --unit=netns-gate-netns_basic-[0-9a-f-]{36} -- timeout ' \
@@ -341,19 +347,24 @@ wait "${OTHER_PID}" || OTHER_STATUS=$?
 # outlives its cargo as a hung test's does; the gate must stop it through its
 # scope. Skipped where no systemd user scope can be killed.
 real_systemd_case() {
-  local dir gate cargo_pid sleep_pid status=0
+  local dir gate cargo_pid sleep_pid cgpath scope status=0
   # shellcheck disable=SC2016  # it must expand in the probe scope's own shell
   if ! systemd-run --user --scope --quiet --collect -- bash -c \
     '[[ -w "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/cgroup.kill" ]]' >/dev/null 2>&1; then
     echo "netns-test-gate-contract: skipped the real-systemd case: no systemd user scope that may be killed here"
     return 0
   fi
-  dir="$(mktemp -d)"
+  # The gate refuses to start beside another scope of this user's.
+  if [[ -n "$(systemctl --user list-units --plain --no-legend 'netns-gate-*.scope')" ]]; then
+    echo "netns-test-gate-contract: skipped the real-systemd case: a netns-gate scope already exists"
+    return 0
+  fi
+  dir="$(mktemp -d -p "${TSTUB}")"
   mkfifo "${dir}/ready"
   cat > "${dir}/cargo" <<'EOF'
 #!/usr/bin/env bash
 sleep infinity &
-echo "$$ $!" > "${REAL_DIR}/pids"
+echo "$$ $! $(sed -n 's/^0:://p' /proc/self/cgroup)" > "${REAL_DIR}/pids"
 echo ready > "${REAL_DIR}/ready"
 wait
 EOF
@@ -362,14 +373,17 @@ EOF
     bash "${REPO_ROOT}/scripts/netns_test_gate.sh" --only netns_basic >/dev/null 2>"${dir}/gate.err" &
   gate=$!
   timeout 30 cat "${dir}/ready" >/dev/null || fail "the real-systemd run never started its fake cargo"
-  read -r cargo_pid sleep_pid < "${dir}/pids"
+  read -r cargo_pid sleep_pid cgpath < "${dir}/pids"
+  scope="${cgpath##*/}"
   kill -KILL "${cargo_pid}"
   wait "${gate}" || status=$?
   [[ "${status}" -eq 137 ]] || fail "the real-systemd gate exited ${status}, expected 137"
   timeout 30 tail --pid="${sleep_pid}" -f /dev/null \
     || fail "the real-systemd gate left the process of the killed cargo running"
-  [[ -z "$(systemctl --user list-units --plain --no-legend 'netns-gate-*.scope')" ]] \
-    || fail "the real-systemd gate left a scope behind"
+  # systemd collects the empty scope; wait for that one scope, within a bound.
+  # shellcheck disable=SC2016  # it must expand in the waiting shell
+  timeout 30 bash -c 'until [[ -z "$(systemctl --user list-units --plain --no-legend "$1")" ]]; do sleep 0.1; done' _ "${scope}" \
+    || fail "the real-systemd gate left ${scope} behind"
   rm -rf "${dir}"
   echo "netns-test-gate-contract: real-systemd case OK"
 }

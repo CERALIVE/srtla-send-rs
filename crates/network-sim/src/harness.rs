@@ -1727,21 +1727,23 @@ fn veth_names(pid: u32, i: usize, gated: bool) -> (String, String) {
 mod veth_name_tests {
     use super::veth_names;
 
+    /// Gated names carry only `-` separators and ungated ones only `_`, so the
+    /// two can never be equal, whatever the pid or link number, and a long link
+    /// number cut to 15 chars does not change that.
     #[test]
     fn a_gated_pair_never_shares_a_name_with_an_ungated_one() {
-        for (pid, i) in [(0, 0), (0x1a2b, 3), (0xfffe, 12)] {
-            let (gs, gr) = veth_names(pid, i, true);
-            let (us, ur) = veth_names(pid, i, false);
-            assert_eq!(
-                (gs.as_str(), gr.as_str()),
-                (&*format!("vs{pid:x}-{i}"), &*format!("vr{pid:x}-{i}"))
-            );
-            assert_eq!(
-                (us.as_str(), ur.as_str()),
-                (&*format!("vs{pid:x}_{i}"), &*format!("vr{pid:x}_{i}"))
-            );
-            assert!(gs != us && gr != ur);
-            assert!(gs.len() <= 15 && gr.len() <= 15);
+        for pid in [0, 0x1a2b, 0xfffe] {
+            for i in [0, 9, 10, 99_999, usize::MAX] {
+                let (gs, gr) = veth_names(pid, i, true);
+                let (us, ur) = veth_names(pid, i, false);
+                for name in [&gs, &gr] {
+                    assert!(name.len() <= 15 && !name.contains('_'), "{name}");
+                }
+                for name in [&us, &ur] {
+                    assert!(name.len() <= 15 && !name.contains('-'), "{name}");
+                }
+                assert!(gs != us && gr != ur);
+            }
         }
     }
 }

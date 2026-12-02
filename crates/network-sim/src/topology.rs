@@ -99,10 +99,10 @@ impl Namespace {
         if record.is_none() {
             let _ = sudo(&["ip", "link", "del", local_iface]);
         }
-        // `link` before the add, so the gate still hears of a pair a killed run
-        // left in the host namespace before the ends moved into their namespaces.
+        // `linkpending` before the add, so the gate still hears of a pair a run
+        // killed while creating it may have left.
         if let Some(record) = &record {
-            record_namespace(Path::new(record), "link", local_iface)?;
+            record_namespace(Path::new(record), "linkpending", local_iface)?;
         }
 
         // Create pair in host namespace
@@ -118,6 +118,22 @@ impl Namespace {
             peer_iface,
         ])
         .context("create veth pair")?;
+        // `link <name> <ifindex>` only after the add succeeded, so a name another
+        // actor already holds is never this run's to delete. The ifindex tells
+        // this pair from a later one that reuses the name; the gate removes it
+        // if a run killed before the ends moved into their namespaces left it
+        // in the host namespace.
+        if let Some(record) = &record {
+            let shown = sudo_checked(&["ip", "-o", "link", "show", local_iface])
+                .with_context(|| format!("identify veth '{local_iface}'"))?;
+            let stdout = String::from_utf8_lossy(&shown.stdout);
+            let ifindex = stdout.split(':').next().unwrap_or("").trim();
+            record_namespace(
+                Path::new(record),
+                "link",
+                &format!("{local_iface} {ifindex}"),
+            )?;
+        }
 
         debug!(local = local_iface, peer = peer_iface, "created veth pair");
 
@@ -218,8 +234,9 @@ mod tests {
                 "#!/bin/sh\nrec=\nif [ -f '{record}' ]; then\nwhile IFS= read -r line; do \
                  rec=\"$rec$line,\"; done < '{record}'\nfi\nprintf '%s | %s\\n' \"$*\" \"$rec\" \
                  >> '{calls}'\ncase \"$*\" in\n'ip netns add taken') exit 1 ;;\n'stat -c %i \
-                 /run/netns/mine') echo 4242 ;;\n'stat -c %i /run/netns/peer') echo 4343 \
-                 ;;\nesac\n",
+                 /run/netns/mine') echo 4242 ;;\n'stat -c %i /run/netns/peer') echo 4343 ;;\n'ip \
+                 -o link show vs-1-0') echo '77: vs-1-0@vr-1-0: <BROADCAST>' ;;\n'ip link add \
+                 vs-1-9 '*) exit 1 ;;\nesac\n",
                 record = record.display(),
                 calls = calls.display()
             ),
@@ -244,8 +261,9 @@ mod tests {
             calls
                 .lines()
                 .any(|line| line.starts_with("ip link add vs-1-0 ")
-                    && line.ends_with(",link vs-1-0,")),
-            "the veth pair is on record before `ip link add` runs; calls:\n{calls}"
+                    && line.ends_with(",linkpending vs-1-0,")),
+            "the veth pair is on record as pending, not created, when `ip link add` runs; \
+             calls:\n{calls}"
         );
         assert!(
             !calls.contains("ip link del vs-1-0"),
@@ -266,7 +284,7 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&record).unwrap(),
             "pending mine\ncreated mine 4242\npending taken\npending peer\ncreated peer \
-             4343\nlink vs-1-0\n"
+             4343\nlinkpending vs-1-0\nlink vs-1-0 77\nlinkpending vs-1-9\n"
         );
     }
 
@@ -287,6 +305,11 @@ mod tests {
         let peer = Namespace::new("peer").expect("the stub add of 'peer' succeeds");
         mine.add_veth_link(&peer, "vs-1-0", "vr-1-0", "10.0.0.1/24", "10.0.0.2/24")
             .expect("the stub accepts every veth call");
+        assert!(
+            mine.add_veth_link(&peer, "vs-1-9", "vr-1-9", "10.0.1.1/24", "10.0.1.2/24")
+                .is_err(),
+            "the stub add of 'vs-1-9' fails"
+        );
         drop(peer);
         drop(mine);
         let name = unique_ns_name("t");

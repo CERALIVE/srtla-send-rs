@@ -31,7 +31,7 @@ CI run does not prove the privileged topology. Run them only through
 `tests/netns_*.rs` target, one test at a time: the harness names veth pairs after the
 process id, so two tests of one target would collide on `ip link add`. Only one gate runs
 at a time on a host (a second exits 2), and it also exits 2 while a `netns-gate-*` scope of
-an earlier run still exists, because `sudo` closes the lock's file descriptor and a root
+an earlier run still exists in this user's systemd manager, because `sudo` closes the lock's file descriptor and a root
 process left behind would not keep it. Before any target it checks that it can start
 a systemd user scope and write that scope's `cgroup.kill` (otherwise it exits 2). Each
 target runs in its own `systemd-run --user --scope`. When a target fails, including when
@@ -50,9 +50,12 @@ run one at a time, so no other harness run can take a name this run made, and de
 it by name cannot hit another harness run's namespace. Each namespace is checked (inode,
 processes) and deleted in one privileged call, but that call still deletes by name, so a
 namespace someone creates by hand under such a name in between is lost. `add_veth_link`
-likewise skips its pre-delete under the gate and records `link <name>` before `ip link
-add`, and `veth_names` (`crates/network-sim/src/harness.rs`) ends a gated pair's names in
-`-<n>`, so a pair a killed run left in the host namespace can be removed. A name another
+likewise skips its pre-delete under the gate, records `linkpending <name>` before `ip link
+add` and `link <name> <ifindex>` only once that add has succeeded, and `veth_names`
+(`crates/network-sim/src/harness.rs`) ends a gated pair's names in `-<n>`. A pair a killed
+run left in the host namespace is removed only if it still has the recorded ifindex, in
+one privileged call; a name left `linkpending`, such as one another actor already held
+when the add failed, is only reported. A name another
 run holds is never deleted, a name left `pending` is only reported, and a namespace whose
 inode in `/run/netns` no longer matches, because another took the name, is left alone. A namespace
 that still has processes, or whose processes cannot be listed, is left in place and

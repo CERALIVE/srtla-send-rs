@@ -79,7 +79,8 @@ flock -n 5 || {
 
 # Each target runs in a `netns-gate-*` scope, which exists while anything of the
 # run lives, root processes included. One still there is an earlier run that was
-# not cleaned up, and this one would race it for the same names.
+# not cleaned up, and this one would race it for the same names. `systemctl
+# --user` sees only this user's scopes.
 if ! leftover="$(systemctl --user list-units --plain --no-legend 'netns-gate-*.scope')"; then
   echo "netns-test-gate: could not list the netns-gate scopes with systemctl --user" >&2
   exit 2
@@ -105,7 +106,8 @@ systemd-run --user --scope --quiet --collect -- \
 # Each run also gets its own record file, named by NETNS_GATE_RECORD:
 # Namespace::new (crates/network-sim/src/topology.rs) writes `pending <name>`
 # to it before `ip netns add` and `created <name> <inode>` once that add has
-# succeeded; add_veth_link writes `link <name>` before `ip link add`.
+# succeeded; add_veth_link writes `linkpending <name>` before `ip link add` and
+# `link <name> <ifindex>` once that add has succeeded.
 RUN_DIR="$(mktemp -d)"
 trap 'rm -rf "${RUN_DIR}"' EXIT
 
@@ -163,18 +165,31 @@ remove_created_namespaces() {
   done
 }
 
+# Deletes a veth pair in one privileged call, if it still has the ifindex this
+# run recorded when its add succeeded; status 10 means another link holds the name.
+remove_link() {
+  # shellcheck disable=SC2016  # it must expand in the privileged shell
+  sudo -n bash -c '
+    [[ "$(ip -o link show "$1" | cut -d: -f1)" == "$2" ]] || exit 10
+    ip link del "$1"
+  ' _ "$1" "$2"
+}
+
 # A veth pair is made in the host namespace and then moved into its namespaces,
 # where it goes with them; a run killed in between leaves it here. Under the gate
 # its names end in `-<n>` (veth_names in crates/network-sim/src/harness.rs).
 remove_leftover_links() {
-  local link
-  for link in "$@"; do
+  local entry link
+  for entry in "$@"; do
+    link="${entry%% *}"
+    # Moved into a namespace, where it went with it, or deleted by the run itself.
     ip link show "${link}" >/dev/null 2>&1 || continue
-    if sudo -n ip link del "${link}"; then
-      warn "removed veth ${link} left in the host namespace by this run"
-    else
-      warn "could not remove veth ${link}; run: sudo ip link del ${link}"
-    fi
+    remove_link "${link}" "${entry#* }"
+    case $? in
+      0) warn "removed veth ${link} left in the host namespace by this run" ;;
+      10) warn "${link} is no longer the veth pair this run created; left it" ;;
+      *) warn "could not remove veth ${link}; run: sudo ip link del ${link}" ;;
+    esac
   done
 }
 
@@ -183,7 +198,7 @@ remove_leftover_links() {
 # them. A step that fails is reported, and the remaining steps still run.
 clean_up_run() {
   local record="$1" scope="$2.scope" cg ns quiet=no
-  local -a created unconfirmed links
+  local -a created unconfirmed links unconfirmed_links
   if ! cg="$(systemctl --user show --property=ControlGroup --value "${scope}")"; then
     warn "could not look up ${scope}; check it with: systemctl --user status ${scope}"
   elif [[ -n "${cg}" && "${cg}" != */"${scope}" ]]; then
@@ -205,7 +220,7 @@ clean_up_run() {
   # `created <name> <inode>`, one per namespace this run made; `link <name>`,
   # one per veth pair.
   mapfile -t created < <(awk '$1 == "created" {print $2 " " $3}' "${record}" | sort -u)
-  mapfile -t links < <(awk '$1 == "link" {print $2}' "${record}" | sort -u)
+  mapfile -t links < <(awk '$1 == "link" {print $2 " " $3}' "${record}" | sort -u)
   # Pending but never created: the add failed (another run may hold that name)
   # or was cut short, so whose namespace it is cannot be told.
   mapfile -t unconfirmed < <(awk '$1 == "pending" {print $2}' "${record}" | sort -u \
@@ -213,9 +228,14 @@ clean_up_run() {
   for ns in "${unconfirmed[@]}"; do
     warn "this run never saw ${ns} created; if it is this run's, run: sudo ip netns delete ${ns}"
   done
+  mapfile -t unconfirmed_links < <(awk '$1 == "linkpending" {print $2}' "${record}" | sort -u \
+    | comm -23 - <(printf '%s\n' "${links[@]%% *}"))
+  for ns in "${unconfirmed_links[@]}"; do
+    warn "this run never saw veth ${ns} created; if it is this run's, run: sudo ip link del ${ns}"
+  done
   [[ "${#created[@]}" -gt 0 || "${#links[@]}" -gt 0 ]] || return 0
   if [[ "${quiet}" != yes ]]; then
-    warn "the run's processes may still be running, so nothing is removed; check: ${created[*]%% *} ${links[*]}"
+    warn "the run's processes may still be running, so nothing is removed; check: ${created[*]%% *} ${links[*]%% *}"
     return
   fi
   [[ "${#created[@]}" -eq 0 ]] || remove_created_namespaces "${created[@]}"
