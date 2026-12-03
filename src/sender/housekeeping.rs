@@ -8,10 +8,12 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 
 use super::connections::{reconnect_uplink, recover_connection};
-use super::egress_tick;
+use super::egress_tick::{TickFlow, handle_egress};
 use super::rehome::RehomeGate;
 use super::sequence::SequenceTracker;
-use super::uplink::{ConnIoMap, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for};
+use super::uplink::{
+    ConnIo, ConnIoMap, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for,
+};
 
 pub const GLOBAL_TIMEOUT_MS: u64 = 10_000;
 
@@ -61,8 +63,8 @@ pub async fn handle_housekeeping(
         // leaves the socket holding an ifindex that no longer names the device,
         // and neither the liveness timeout nor a send error would report it in
         // time. Inert for an unmapped link.
-        if let Some(io) = conn_io.get_mut(&conn.conn_id)
-            && egress_tick::handle_egress(
+        if let Some(io) = conn_io.get_mut(&conn.conn_id) {
+            match handle_egress(
                 conn,
                 io,
                 reader_handles,
@@ -72,9 +74,14 @@ pub async fn handle_housekeeping(
                 current_ms,
             )
             .await
-                == egress_tick::TickFlow::Skip
-        {
-            continue;
+            {
+                TickFlow::Continue => {}
+                TickFlow::Skip => continue,
+                TickFlow::Rebound => {
+                    register_recovering_link(conn, Some(io), reg, current_ms).await;
+                    continue;
+                }
+            }
         }
 
         // Simple reconnect-on-timeout, then allow reg driver to proceed
@@ -106,32 +113,7 @@ pub async fn handle_housekeeping(
                     }
                 }
 
-                match reg.pending_reg2_conn() {
-                    Some(id) if id == conn.conn_id => {
-                        info!("{} marked for recovery; re-sending REG1", label);
-                        let pkt = reg.build_reg1_for(conn.conn_id, current_ms);
-                        if let Some(io) = conn_io.get(&conn.conn_id)
-                            && let Err(e) = io.send_control_padded(&pkt).await
-                        {
-                            warn!("Failed to send REG1 to {label}: {e:?}");
-                        }
-                    }
-                    Some(_) => {
-                        debug!(
-                            "{} timed out but another uplink is awaiting REG2; deferring",
-                            label
-                        );
-                    }
-                    None => {
-                        info!("{} marked for recovery; re-sending REG2", label);
-                        let pkt = reg.build_reg2(conn.conn_id);
-                        if let Some(io) = conn_io.get(&conn.conn_id)
-                            && let Err(e) = io.send_control_padded(&pkt).await
-                        {
-                            warn!("Failed to send REG2 to {label}: {e:?}");
-                        }
-                    }
-                }
+                register_recovering_link(conn, conn_io.get(&conn.conn_id), reg, current_ms).await;
             } else {
                 debug!("{} timed out but in retry interval", conn.label);
             }
@@ -260,6 +242,36 @@ pub async fn handle_housekeeping(
     Ok(())
 }
 
+async fn register_recovering_link(
+    conn: &SrtlaConnection,
+    io: Option<&ConnIo>,
+    reg: &mut SrtlaRegistrationManager,
+    now: u64,
+) {
+    let label = &conn.label;
+    match reg.pending_reg2_conn() {
+        Some(id) if id == conn.conn_id => {
+            info!("{label} marked for recovery; re-sending REG1");
+            let pkt = reg.build_reg1_for(conn.conn_id, now);
+            if let Some(io) = io
+                && let Err(e) = io.send_control_padded(&pkt).await
+            {
+                warn!("Failed to send REG1 to {label}: {e:?}");
+            }
+        }
+        Some(_) => debug!("{label} recovering but another uplink is awaiting REG2; deferring"),
+        None => {
+            info!("{label} marked for recovery; re-sending REG2");
+            let pkt = reg.build_reg2(conn.conn_id);
+            if let Some(io) = io
+                && let Err(e) = io.send_control_padded(&pkt).await
+            {
+                warn!("Failed to send REG2 to {label}: {e:?}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -272,6 +284,9 @@ mod tests {
     use crate::test_helpers::{
         create_test_conn_io_map, create_test_connection, create_test_connections,
     };
+
+    #[cfg(target_os = "linux")]
+    mod rebind;
 
     #[tokio::test]
     async fn dead_reader_is_restarted_for_active_connection() {

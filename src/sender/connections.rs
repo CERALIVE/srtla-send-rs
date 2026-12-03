@@ -604,12 +604,19 @@ pub(super) fn rebuild_uplink_socket(
     // The interface is re-resolved by NAME here, never carried over: the socket
     // being replaced may be holding an ifindex that stopped describing the
     // device, which is the one failure `SO_BINDTODEVICE` cannot recover from.
-    io.egress
-        .resolve_for_bind(&SystemIfaceResolver)
+    let mut replacement = io
+        .egress
+        .prepare_rebind(&SystemIfaceResolver)
         .map_err(|fault| anyhow::anyhow!("egress unavailable ({})", fault.as_str()))?;
     io.route_health = observe_route_for(&io.spec);
 
-    io.socket = open_bound_socket(&mut io.egress, io.binder.as_ref(), conn.local_ip, io.remote)?;
+    io.socket = open_bound_socket(
+        &mut replacement,
+        io.binder.as_ref(),
+        conn.local_ip,
+        io.remote,
+    )?;
+    io.egress = replacement;
 
     conn.reset_for_reconnect(now);
     // A reconnected link comes back with an empty packet log, so the tracker
@@ -1243,6 +1250,129 @@ mod tests {
                 .unwrap()
                 .confirm(io.socket.generation(), key)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn failed_uplink_rebind_keeps_the_installed_binding_until_retry() {
+        use crate::bind_map::IfaceName;
+        use crate::net::{DeviceBinder, EgressFault, EgressPoll, IfaceResolver};
+        use crate::sender::egress_tick::{TickFlow, handle_egress};
+
+        struct PreviousIndex(u32);
+        impl IfaceResolver for PreviousIndex {
+            fn ifindex(&self, _: &str) -> Option<u32> {
+                Some(self.0)
+            }
+        }
+
+        struct MissingSource;
+        impl UplinkBinder for MissingSource {
+            fn bind(&self, _: &socket2::Socket, _: IpAddr) -> Result<()> {
+                Err(std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL).into())
+            }
+        }
+
+        let index = SystemIfaceResolver.ifindex("lo").unwrap();
+        // Simulate the previous incarnation's ifindex without changing the host.
+        for (old_index, send_fault, stale) in [
+            (index + 1, false, true),
+            (index, true, true),
+            (index, false, false),
+        ] {
+            let remote: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+            let ip = remote.ip();
+            let spec = UplinkSpec {
+                ip,
+                iface: Some(IfaceName::parse("lo").unwrap()),
+                link_id: None,
+                weight: 1,
+            };
+            let binder = Arc::new(DeviceBinder::new("lo"));
+            let mut egress = EgressLifecycle::for_spec(spec.iface.as_ref());
+            egress.resolve_for_bind(&PreviousIndex(old_index)).unwrap();
+            egress.set_birth_map(19);
+            let socket = open_bound_socket(&mut egress, binder.as_ref(), ip, remote).unwrap();
+            let generation = socket.generation();
+            let old_receipt = egress.observation_sample().unwrap();
+            let key = egress.proc_key().unwrap();
+            assert!(old_receipt.confirm(generation, key));
+            if send_fault {
+                assert_eq!(
+                    egress.note_send_error(&std::io::Error::from_raw_os_error(libc::ENETUNREACH)),
+                    Some(EgressFault::NetworkUnreachable)
+                );
+            }
+            let mut io = ConnIo {
+                socket,
+                binder: Arc::new(MissingSource),
+                remote,
+                spec,
+                egress,
+                route_health: RouteHealth::Unknown,
+            };
+            let mut conn = SrtlaConnection::new_registering(1, "lo".into(), ip, 0);
+            let mut sequences = SequenceTracker::new();
+            conn.record_reconnect_attempt(100);
+            let err = rebuild_uplink_socket(&mut conn, &mut io, &mut sequences, 100).unwrap_err();
+            recover_connection(&mut conn, &mut sequences);
+
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+                Some(libc::EADDRNOTAVAIL)
+            );
+            assert_eq!(io.socket.generation(), generation);
+            assert!(io.egress.observation_sample().is_none());
+            assert!(!old_receipt.confirm(generation, key));
+            assert_eq!(
+                io.egress.needs_rebind(),
+                stale,
+                "failed open at ifindex {index} changed staleness for installed ifindex \
+                 {old_index}"
+            );
+            let poll = if old_index == index {
+                EgressPoll::Unchanged
+            } else {
+                EgressPoll::Reenumerated {
+                    from: old_index,
+                    to: index,
+                }
+            };
+            assert_eq!(io.egress.poll(&SystemIfaceResolver), poll);
+
+            io.binder = binder;
+            if stale {
+                let (tx, _rx) = crate::sender::uplink::create_uplink_channel();
+                let mut readers = HashMap::new();
+                assert_eq!(
+                    handle_egress(
+                        &mut conn,
+                        &mut io,
+                        &mut readers,
+                        &tx,
+                        &mut sequences,
+                        "127.0.0.1",
+                        1100,
+                    )
+                    .await,
+                    TickFlow::Rebound
+                );
+                readers.remove(&conn.conn_id).unwrap().handle.abort();
+            } else {
+                rebuild_uplink_socket(&mut conn, &mut io, &mut sequences, 1100).unwrap();
+            }
+            let new_generation = io.socket.generation();
+            assert_ne!(new_generation, generation);
+            assert_eq!(io.egress.poll(&SystemIfaceResolver), EgressPoll::Unchanged);
+            assert!(!io.egress.needs_rebind());
+            assert!(!old_receipt.confirm(generation, key));
+            let receipt = io.egress.observation_sample().unwrap();
+            assert_eq!(receipt.1, Some(19));
+            assert_eq!(
+                receipt.with_current(|g, _, i| (g, i)),
+                Some((new_generation, index))
+            );
+        }
     }
 
     /// The device binder binds the same plain IPv4 address as the source binder.

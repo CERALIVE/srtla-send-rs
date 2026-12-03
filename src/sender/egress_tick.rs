@@ -24,13 +24,14 @@ use crate::net::{
     observe_default_route,
 };
 
-/// Whether the rest of the tick should still run for this link.
+/// What housekeeping should do next for this link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TickFlow {
     Continue,
-    /// The link was removed or rebound; keepalives and registration would act on
-    /// a socket that is gone or brand new.
+    /// The interface is absent or a rebind attempt failed.
     Skip,
+    /// The new socket needs registration, not another reconnect or a keepalive.
+    Rebound,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -44,17 +45,12 @@ pub async fn handle_egress(
     now_ms: u64,
 ) -> TickFlow {
     let route_before = io.route_health;
-    match io.egress.poll(&SystemIfaceResolver) {
-        EgressPoll::Unchanged => {}
-        EgressPoll::Reenumerated { from, to } => warn!(
-            "{}: egress interface re-enumerated (ifindex {from} -> {to}); rebinding rather than \
-             reusing the stale socket",
-            conn.label
-        ),
-        EgressPoll::Removed => warn!(
+    let poll = io.egress.poll(&SystemIfaceResolver);
+    if poll == EgressPoll::Removed {
+        warn!(
             "{}: egress interface is gone; link removed until it returns or a reload names another",
             conn.label
-        ),
+        );
     }
     io.route_health = observe_route(io);
     report_route_transition(&conn.label, route_before, io.route_health);
@@ -71,13 +67,20 @@ pub async fn handle_egress(
 
     let label = conn.label.clone();
     conn.record_reconnect_attempt(now_ms);
+    if let EgressPoll::Reenumerated { from, to } = poll {
+        warn!(
+            "{label}: egress interface re-enumerated (ifindex {from} -> {to}); rebinding rather \
+             than reusing the stale socket"
+        );
+    }
     if let Err(e) = reconnect_uplink(conn, io, receiver_host, seq_tracker, now_ms).await {
         warn!("{label}: failed to rebind after an egress fault: {e}");
         recover_connection(conn, seq_tracker);
+        TickFlow::Skip
     } else {
         restart_reader_for(conn, io.socket.clone(), reader_handles, packet_tx);
+        TickFlow::Rebound
     }
-    TickFlow::Skip
 }
 
 /// The route invariant for this link right now.
