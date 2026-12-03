@@ -60,6 +60,31 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EgressWarnings {
 
 #[tokio::test]
 async fn the_first_successful_rebind_registers_on_its_new_socket() {
+    // tracing caches for the whole process whether a log call is enabled, and
+    // another test's thread reaching one of these warnings can cache it as disabled
+    // while they are counted. A process started with exactly these arguments runs
+    // only this test, so it has no such thread.
+    const ALONE: [&str; 2] = [
+        "--exact",
+        "sender::housekeeping::tests::rebind::the_first_successful_rebind_registers_on_its_new_socket",
+    ];
+    if !std::env::args_os().skip(1).eq(ALONE) {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(ALONE)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let only_this_passed = stdout
+            .lines()
+            .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"));
+        assert!(
+            child.status.success() && only_this_passed,
+            "{stdout}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
     let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let remote = receiver.local_addr().unwrap();
     // Keep the survivor's normal RTT probes out of the recovering link's witness.
