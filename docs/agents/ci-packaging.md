@@ -9,7 +9,9 @@ Two workflows. Both build on the pinned nightly; neither publishes a binding.
   does not shadow them), and a `build-deb` matrix that cross-compiles
   `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` and packages each `.deb`
   so a packaging break is caught before any tag. The CI `.deb` job runs on
-  `ubuntu-latest` on purpose; its artifacts are never shipped.
+  `ubuntu-latest` on purpose; its artifacts are never shipped. Every `ci.yml` job sets
+  `timeout-minutes`, at most 30 (GitHub's default is 360); the release workflow
+  contract test fails on a job without one.
 - **`release.yml`** (tag push `v*`): the full gate plus `loom` and `miri`, then
   `build-deb` inside **`debian:bookworm-slim`** for both arches. Each ELF's versioned
   imports are inspected and anything above **`GLIBC_2.36`** (Debian 12, the device

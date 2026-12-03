@@ -252,6 +252,17 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertTrue(all_features[0].has_arguments("--workspace"))
         self.assertTrue(all_features[0].is_bounded)
 
+    def test_every_ci_job_is_time_limited(self) -> None:
+        # Without a limit a hung step holds the run for GitHub's 360 minutes.
+        with CI.open(encoding="utf-8") as workflow_file:
+            jobs = yaml.safe_load(workflow_file)["jobs"]
+        unbounded = [
+            job_id
+            for job_id, job in jobs.items()
+            if not 0 < job.get("timeout-minutes", 0) <= 30
+        ]
+        self.assertEqual(unbounded, [])
+
     def test_ci_declares_no_javascript_runtime(self) -> None:
         # Every gate here is Rust, Python-via-uv, or bash. A JS runtime in this
         # workflow would only ever be there to serve a publish track that this
