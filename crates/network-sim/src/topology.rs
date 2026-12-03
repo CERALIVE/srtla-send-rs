@@ -27,6 +27,17 @@ fn record_namespace(record: &Path, state: &str, entry: &str) -> Result<()> {
         .with_context(|| format!("record netns '{entry}' in '{}'", record.display()))
 }
 
+/// An interface index the kernel's own allocation will not reach soon. Under the
+/// gate the run claims it with `ip link add ... index N`, so the identity it
+/// records belongs to that very creation: the add fails if the name or the index
+/// is taken, and a link that replaces the pair later does not get this index from
+/// the kernel's own allocation (an outside actor could still ask for it once free).
+fn next_veth_index() -> u32 {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000;
+    1_900_000_000 + (std::process::id() % 0xffff) * 1000 + seq
+}
+
 impl Namespace {
     pub fn new(name: &str) -> Result<Self> {
         let record = std::env::var_os(NETNS_RECORD_ENV);
@@ -56,6 +67,9 @@ impl Namespace {
             let stat = sudo_checked(&["stat", "-c", "%i", &path])
                 .with_context(|| format!("identify netns '{name}'"))?;
             let inode = String::from_utf8_lossy(&stat.stdout).trim().to_owned();
+            if inode.parse::<u64>().is_err() {
+                bail!("netns '{name}' has no inode to record (stat said {inode:?})");
+            }
             record_namespace(Path::new(record), "created", &format!("{name} {inode}"))?;
         }
 
@@ -93,22 +107,33 @@ impl Namespace {
         local_ip: &str,
         peer_ip: &str,
     ) -> Result<()> {
-        // Clean up stale veth (idempotent)
-        let _ = sudo(&["ip", "link", "del", local_iface]);
+        let record = std::env::var_os(NETNS_RECORD_ENV);
+        // Clean up stale veth (idempotent). Not under the gate: there the name
+        // may be another run's, and the gate removes this run's own leftovers.
+        if record.is_none() {
+            let _ = sudo(&["ip", "link", "del", local_iface]);
+        }
+        // `linkpending` before the add, so the gate still hears of a pair a run
+        // killed while creating it may have left.
+        if let Some(record) = &record {
+            record_namespace(Path::new(record), "linkpending", local_iface)?;
+        }
 
-        // Create pair in host namespace
-        sudo_checked(&[
-            "ip",
-            "link",
-            "add",
-            local_iface,
-            "type",
-            "veth",
-            "peer",
-            "name",
-            peer_iface,
-        ])
-        .context("create veth pair")?;
+        // Create pair in host namespace. Under the gate the run picks the ifindex.
+        let index = record.as_ref().map(|_| next_veth_index().to_string());
+        let mut add = vec!["ip", "link", "add", local_iface];
+        if let Some(index) = &index {
+            add.extend(["index", index.as_str()]);
+        }
+        add.extend(["type", "veth", "peer", "name", peer_iface]);
+        sudo_checked(&add).context("create veth pair")?;
+        // `link <name> <ifindex>` only after the add succeeded, so a name another
+        // actor already holds is never this run's to delete. The gate removes the
+        // pair if a run killed before the ends moved into their namespaces left it
+        // in the host namespace.
+        if let (Some(record), Some(index)) = (&record, &index) {
+            record_namespace(Path::new(record), "link", &format!("{local_iface} {index}"))?;
+        }
 
         debug!(local = local_iface, peer = peer_iface, "created veth pair");
 
@@ -209,7 +234,8 @@ mod tests {
                 "#!/bin/sh\nrec=\nif [ -f '{record}' ]; then\nwhile IFS= read -r line; do \
                  rec=\"$rec$line,\"; done < '{record}'\nfi\nprintf '%s | %s\\n' \"$*\" \"$rec\" \
                  >> '{calls}'\ncase \"$*\" in\n'ip netns add taken') exit 1 ;;\n'stat -c %i \
-                 /run/netns/mine') echo 4242 ;;\nesac\n",
+                 /run/netns/mine') echo 4242 ;;\n'stat -c %i /run/netns/peer') echo 4343 ;;\n'ip \
+                 link add vs-1-9 '*) exit 1 ;;\nesac\n",
                 record = record.display(),
                 calls = calls.display()
             ),
@@ -233,6 +259,19 @@ mod tests {
         assert!(
             calls
                 .lines()
+                .any(|line| line.starts_with("ip link add vs-1-0 index ")
+                    && line.ends_with(",linkpending vs-1-0,")),
+            "the veth pair is on record as pending, not created, when `ip link add` runs; \
+             calls:\n{calls}"
+        );
+        assert!(
+            !calls.contains("ip link del vs-1-0"),
+            "under the gate a link name that may be another run's is never deleted; \
+             calls:\n{calls}"
+        );
+        assert!(
+            calls
+                .lines()
                 .any(|line| line == "ip netns add mine | pending mine,"),
             "`pending` must be on record, and `created` not yet, when the add runs; \
              calls:\n{calls}"
@@ -241,9 +280,18 @@ mod tests {
             !calls.contains("ip netns del taken"),
             "under the gate a name that may be another run's is never deleted; calls:\n{calls}"
         );
+        let index = calls
+            .lines()
+            .find(|line| line.starts_with("ip link add vs-1-0 index "))
+            .and_then(|line| line.split_whitespace().nth(5))
+            .expect("the add of vs-1-0 names the index it claims");
+        assert!(index.parse::<u32>().is_ok(), "{index}");
         assert_eq!(
             std::fs::read_to_string(&record).unwrap(),
-            "pending mine\ncreated mine 4242\npending taken\n"
+            format!(
+                "pending mine\ncreated mine 4242\npending taken\npending peer\ncreated peer \
+                 4343\nlinkpending vs-1-0\nlink vs-1-0 {index}\nlinkpending vs-1-9\npending odd\n"
+            )
         );
     }
 
@@ -261,6 +309,19 @@ mod tests {
             Namespace::new("taken").is_err(),
             "the stub add of 'taken' fails"
         );
+        let peer = Namespace::new("peer").expect("the stub add of 'peer' succeeds");
+        mine.add_veth_link(&peer, "vs-1-0", "vr-1-0", "10.0.0.1/24", "10.0.0.2/24")
+            .expect("the stub accepts every veth call");
+        assert!(
+            mine.add_veth_link(&peer, "vs-1-9", "vr-1-9", "10.0.1.1/24", "10.0.1.2/24")
+                .is_err(),
+            "the stub add of 'vs-1-9' fails"
+        );
+        assert!(
+            Namespace::new("odd").is_err(),
+            "a namespace whose inode cannot be read is never recorded as created"
+        );
+        drop(peer);
         drop(mine);
         let name = unique_ns_name("t");
         assert!(

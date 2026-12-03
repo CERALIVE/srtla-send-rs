@@ -38,7 +38,13 @@ shift
 [[ -n "${unit}" || -z "${FAKE_NO_SCOPES:-}" ]] || exit 1
 exec "$@"
 EOF
-chmod +x "${STUB}/cargo" "${STUB}/systemd-run"
+cat > "${STUB}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+# The gate's look for a scope an earlier run left; FAKE_LEFTOVER_SCOPE is one.
+[[ "$*" == "--user list-units --plain --no-legend netns-gate-*.scope" ]] || exit 1
+[[ -z "${FAKE_LEFTOVER_SCOPE:-}" ]] || echo "${FAKE_LEFTOVER_SCOPE} loaded active running"
+EOF
+chmod +x "${STUB}/cargo" "${STUB}/systemd-run" "${STUB}/systemctl"
 
 # Fails unless the recorded calls ran exactly the targets on stdin, each once, serially.
 check_calls() {
@@ -65,9 +71,9 @@ PATH="${STUB}:${PATH}" bash "${REPO_ROOT}/scripts/netns_test_gate.sh" --only net
 check_calls <<<"netns_arrival_reports"
 
 # A host where no scope can start, one whose scopes start but have no writable
-# cgroup.kill, and a second gate while one holds the lock: each must refuse
-# with 2 before running any target.
-for CASE in no-scopes unkillable locked; do
+# cgroup.kill, a scope an earlier run left, and a second gate while one holds
+# the lock: each must refuse with 2 before running any target.
+for CASE in no-scopes unkillable leftover locked; do
   set +e
   case "${CASE}" in
     locked)
@@ -77,6 +83,10 @@ for CASE in no-scopes unkillable locked; do
     unkillable)
       rm "${PROBE_CG}/cgroup.kill"
       PATH="${STUB}:${PATH}" bash "${REPO_ROOT}/scripts/netns_test_gate.sh" >/dev/null 2>&1
+      ;;
+    leftover)
+      FAKE_LEFTOVER_SCOPE=netns-gate-netns_basic-0.scope PATH="${STUB}:${PATH}" \
+        bash "${REPO_ROOT}/scripts/netns_test_gate.sh" >/dev/null 2>&1
       ;;
     *)
       FAKE_NO_SCOPES=1 PATH="${STUB}:${PATH}" bash "${REPO_ROOT}/scripts/netns_test_gate.sh" >/dev/null 2>&1
@@ -143,6 +153,7 @@ exec "$@"
 EOF
 cat > "${TSTUB}/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
+[[ "$*" != "--user list-units --plain --no-legend netns-gate-*.scope" ]] || exit 0
 [[ "$1 $2 $3 $4" == "--user show --property=ControlGroup --value" ]] || exit 1
 if [[ -n "${FAKE_CGROUP}" ]]; then
   echo "${FAKE_CGROUP}"
@@ -170,15 +181,27 @@ EOF
 # never saw finish, a name whose add failed because another run holds exactly
 # that name, a process of its own inside basic_s-1-0, and itself. basic_t_1_4
 # also holds a process that is not part of this run, and basic_q_1_5 has since
-# been deleted and taken again by another namespace (another inode).
+# been deleted and taken again by another namespace (another inode). Of its two
+# veth pairs, vs-1-0 is still in the host namespace and vs-1-1 went with a
+# namespace, as did vs-1-10, whose name has vs-1-1 as a prefix. Its add of vs-1-3
+# failed because another actor holds that name, another actor has replaced vs-1-4
+# since (another ifindex), and vs-1-5 and basic_u were recorded without any identity
+# at all, while the host has them without one either: empty must not equal empty.
+# The privileged lookups of vs-1-6 and basic_v print the recorded identity and then
+# fail: that is not an answer to delete on.
 cat > "${TSTUB}/netns_basic-0123456789abcdef" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' 'pending basic_r_1_1' 'created basic_r_1_1 101' 'pending basic_s-1-0' \
   'created basic_s-1-0 100' 'pending basic_t_1_4' 'created basic_t_1_4 104' \
   'pending basic_q_1_5' 'created basic_q_1_5 105' 'pending basic_e-1-6' \
-  'created basic_e-1-6 106' 'pending basic_g_1_2' 'pending basic_s_1_3' >> "${NETNS_GATE_RECORD}"
+  'created basic_e-1-6 106' 'pending basic_g_1_2' 'pending basic_s_1_3' \
+  'linkpending vs-1-0' 'link vs-1-0 10' 'linkpending vs-1-1' 'link vs-1-1 11' \
+  'linkpending vs-1-10' 'link vs-1-10 110' 'linkpending vs-1-3' 'linkpending vs-1-4' \
+  'link vs-1-4 41' 'linkpending vs-1-5' 'link vs-1-5 ' 'pending basic_u' 'created basic_u ' \
+  'linkpending vs-1-6' 'link vs-1-6 61' 'pending basic_v' 'created basic_v 107' >> "${NETNS_GATE_RECORD}"
 printf '%s\n' 'basic_r_1_1 101' 'basic_s-1-0 100' 'basic_t_1_4 104' 'basic_q_1_5 999' \
-  'basic_e-1-6 106' >> "${TSTUB}/netns"
+  'basic_e-1-6 106' basic_u 'basic_v 107' >> "${TSTUB}/netns"
+echo 'vs-1-0 10' >> "${TSTUB}/links"
 sleep infinity &
 printf '%s\n' "$$" "$!" >> "${FAKE_SCOPE}/cgroup.procs"
 echo "$!" > "${TSTUB}/pids.basic_s-1-0"
@@ -188,9 +211,39 @@ exec sleep infinity
 EOF
 cat > "${TSTUB}/bin/ip" <<'EOF'
 #!/usr/bin/env bash
-[[ "$*" == "netns list" ]] || exit 1
-# As on a host whose /run/netns is root-only: listed only through sudo.
-[[ -z "${FAKE_ROOT:-}" ]] || awk '{print $1 " (id: 0)"}' "${TSTUB}/netns"
+printf '%s\n' "$*" >> "${TSTUB}/ip.calls"
+o=""
+[[ "$1" != -o ]] || { o=1; shift; }
+case "$1 $2" in
+  "netns list")
+    # As on a host whose /run/netns is root-only: listed only through sudo.
+    [[ -z "${FAKE_ROOT:-}" ]] || awk '{print $1 " (id: 0)"}' "${TSTUB}/netns"
+    ;;
+  "netns pids")
+    [[ "$3" != "${FAKE_PIDS_FAIL}" ]] || exit 1
+    cat "${TSTUB}/pids.$3" 2>/dev/null || true
+    ;;
+  "netns delete")
+    awk -v name="$3" '$1 != name' "${TSTUB}/netns" > "${TSTUB}/netns.next"
+    mv "${TSTUB}/netns.next" "${TSTUB}/netns"
+    ;;
+  "link show")
+    awk -v n="$3" '$1 == n {print $2 ": " n "@peer: <UP>"; f = 1} END {exit !f}' "${TSTUB}/links" || exit 1
+    # The privileged lookup fails after printing, as a half-failed query could.
+    [[ -z "${o}" || "$3" != "${FAKE_O_SHOW_FAILS:-}" ]]
+    ;;
+  "link del")
+    awk -v n="$3" '$1 != n' "${TSTUB}/links" > "${TSTUB}/links.next"
+    mv "${TSTUB}/links.next" "${TSTUB}/links"
+    ;;
+  *) exit 1 ;;
+esac
+EOF
+cat > "${TSTUB}/bin/stat" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1 $2" == "-c %i" ]] || exit 1
+awk -v name="${3##*/}" '$1 == name {print $2}' "${TSTUB}/netns"
+[[ "${3##*/}" != "${FAKE_STAT_FAILS:-}" ]]
 EOF
 cat > "${TSTUB}/bin/sudo" <<'EOF'
 #!/usr/bin/env bash
@@ -199,15 +252,7 @@ printf '%s\n' "$*" >> "${TSTUB}/sudo.calls"
 shift
 case "$1 $2 $3" in
   "ip netns list") FAKE_ROOT=1 exec ip netns list ;;
-  "ip netns pids")
-    [[ "$4" != "${FAKE_PIDS_FAIL}" ]] || exit 1
-    cat "${TSTUB}/pids.$4" 2>/dev/null || true
-    ;;
-  "stat -c %i") awk -v name="${4##*/}" '$1 == name {print $2}' "${TSTUB}/netns" ;;
-  "ip netns delete")
-    awk -v name="$4" '$1 != name' "${TSTUB}/netns" > "${TSTUB}/netns.next"
-    mv "${TSTUB}/netns.next" "${TSTUB}/netns"
-    ;;
+  bash\ -c\ *) exec "$@" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -235,7 +280,10 @@ export OTHER_PID=$!
 run_failed_gate() {
   # Another run's namespace, with exactly the name this run's add failed on.
   printf 'basic_s_1_3 103\n' > "${TSTUB}/netns"
-  rm -rf "${TSTUB}/"{sudo.calls,timeout.calls,systemd-run.calls,ready,alive} \
+  # Another run's veth pair, the one a failed add collided with, and the one that
+  # replaced vs-1-4.
+  printf 'vs-1-2 12\nvs-1-3 13\nvs-1-4 42\nvs-1-5\nvs-1-6 61\n' > "${TSTUB}/links"
+  rm -rf "${TSTUB}/"{sudo.calls,ip.calls,timeout.calls,systemd-run.calls,ready,alive} \
     "${TSTUB}/pids."* "${TSTUB}/cgroup/run/"*
   mkfifo "${TSTUB}/ready" "${TSTUB}/alive"
   # Reaches EOF once every process holding the gate's fd 9, so every process
@@ -246,21 +294,33 @@ run_failed_gate() {
   # The process lookup in basic_r_1_1 fails: cleanup must leave that namespace
   # in place and go on to the next.
   PATH="${TSTUB}/bin:${PATH}" FAKE_STATUS="$1" FAKE_CGROUP="${2:-}" FAKE_KILL_FAILS="${3:-}" \
-    FAKE_PIDS_FAIL=basic_r_1_1 NETNS_GATE_CGROUP_ROOT="${TSTUB}/cgroup" \
+    FAKE_PIDS_FAIL=basic_r_1_1 NETNS_GATE_CGROUP_ROOT="${TSTUB}/cgroup" LC_ALL="${TEST_LOCALE}" \
+    FAKE_O_SHOW_FAILS=vs-1-6 FAKE_STAT_FAILS=basic_v \
     bash "${REPO_ROOT}/scripts/netns_test_gate.sh" --only netns_basic \
     9>"${TSTUB}/alive" >/dev/null 2>"${TSTUB}/gate.err"
   STATUS=$?
   set -e
 }
 
+# A UTF-8 locale where the host has one: it orders a name before its longer
+# sibling (vs-1-1, vs-1-10) differently from the C locale.
+TEST_LOCALE=C
+if locale -a 2>/dev/null | grep -qix 'en_US.utf-\?8'; then TEST_LOCALE=en_US.UTF-8; fi
+
 check_failed_run() {
   run_failed_gate "$1"
   [[ "${STATUS}" -eq "$1" ]] || fail "the gate exited ${STATUS}, expected $1"
   wait "${READER}" || fail "a process of the failed run is still running"
-  [[ "$(namespaces_left)" == "basic_s_1_3 basic_r_1_1 basic_t_1_4 basic_q_1_5 " ]] \
+  [[ "$(namespaces_left)" == "basic_s_1_3 basic_r_1_1 basic_t_1_4 basic_q_1_5 basic_u basic_v " ]] \
     || fail "the namespaces left are: $(namespaces_left)"
   ! grep -E -- 'basic_s_1_3|basic_g_1_2' "${TSTUB}/sudo.calls" >&2 \
     || fail "the gate ran the calls above on a namespace this run did not make"
+  [[ "$(awk '{printf "%s ", $1}' "${TSTUB}/links")" == "vs-1-2 vs-1-3 vs-1-4 vs-1-5 vs-1-6 " ]] \
+    || fail "the veth pairs left are: $(awk '{printf "%s ", $1}' "${TSTUB}/links")"
+  ! grep -q -- 'vs-1-1' "${TSTUB}/gate.err" \
+    || fail "the gate reported a veth pair that had gone with its namespace"
+  ! grep -E -- '^link del (vs-1-1|vs-1-3|vs-1-4)$' "${TSTUB}/ip.calls" >&2 \
+    || fail "the gate removed a veth pair that was gone, never seen created, or no longer this run's"
   ! grep -E -- '^-n kill' "${TSTUB}/sudo.calls" >&2 \
     || fail "the gate signalled the processes above by id"
   grep -qE -- '^--user --scope --quiet --collect --unit=netns-gate-netns_basic-[0-9a-f-]{36} -- timeout ' \
@@ -285,8 +345,10 @@ for CASE in kill-fails root-cgroup; do
   fi
   [[ "${STATUS}" -eq 124 ]] || fail "with ${CASE}, the gate exited ${STATUS}, expected 124"
   [[ ! -s "${TSTUB}/cgroup/cgroup.kill" ]] || fail "with ${CASE}, the gate wrote to the root cgroup's cgroup.kill"
-  ! grep -sE -- '^-n ip netns delete' "${TSTUB}/sudo.calls" >&2 \
-    || fail "with ${CASE}, the gate removed the namespaces above while the run may still be running"
+  ! grep -sE -- '^(netns delete|link del)' "${TSTUB}/ip.calls" >&2 \
+    || fail "with ${CASE}, the gate removed the things above while the run may still be running"
+  ! grep -sq -- 'bash -c' "${TSTUB}/sudo.calls" \
+    || fail "with ${CASE}, the gate ran a privileged shell while the run may still be running"
   mapfile -t LEFT < <(cat "${TSTUB}"/cgroup/run/*/cgroup.procs)
   kill -KILL "${LEFT[@]}"
   wait "${READER}" || fail "with ${CASE}, the run's fakes did not exit"
@@ -297,5 +359,52 @@ OTHER_STATUS=0
 wait "${OTHER_PID}" || OTHER_STATUS=$?
 [[ "${OTHER_STATUS}" -eq 143 ]] \
   || fail "another run's process of the same target did not survive (status ${OTHER_STATUS})"
+
+# The same gate on the real systemd, with no sudo and no namespaces. The fake
+# cargo starts a process and is then killed from outside, so that process
+# outlives its cargo as a hung test's does; the gate must stop it through its
+# scope. Skipped where no systemd user scope can be killed.
+real_systemd_case() {
+  local dir gate cargo_pid sleep_pid cgpath scope status=0
+  # shellcheck disable=SC2016  # it must expand in the probe scope's own shell
+  if ! systemd-run --user --scope --quiet --collect -- bash -c \
+    '[[ -w "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/cgroup.kill" ]]' >/dev/null 2>&1; then
+    echo "netns-test-gate-contract: skipped the real-systemd case: no systemd user scope that may be killed here"
+    return 0
+  fi
+  # The gate refuses to start beside another scope of this user's.
+  if [[ -n "$(systemctl --user list-units --plain --no-legend 'netns-gate-*.scope')" ]]; then
+    echo "netns-test-gate-contract: skipped the real-systemd case: a netns-gate scope already exists"
+    return 0
+  fi
+  dir="$(mktemp -d -p "${TSTUB}")"
+  mkfifo "${dir}/ready"
+  cat > "${dir}/cargo" <<'EOF'
+#!/usr/bin/env bash
+sleep infinity &
+echo "$$ $! $(sed -n 's/^0:://p' /proc/self/cgroup)" > "${REAL_DIR}/pids"
+echo ready > "${REAL_DIR}/ready"
+wait
+EOF
+  chmod +x "${dir}/cargo"
+  env -u NETNS_GATE_CGROUP_ROOT PATH="${dir}:${PATH}" REAL_DIR="${dir}" NETNS_GATE_LOCK="${dir}/lock" \
+    bash "${REPO_ROOT}/scripts/netns_test_gate.sh" --only netns_basic >/dev/null 2>"${dir}/gate.err" &
+  gate=$!
+  timeout 30 cat "${dir}/ready" >/dev/null || fail "the real-systemd run never started its fake cargo"
+  read -r cargo_pid sleep_pid cgpath < "${dir}/pids"
+  scope="${cgpath##*/}"
+  kill -KILL "${cargo_pid}"
+  wait "${gate}" || status=$?
+  [[ "${status}" -eq 137 ]] || fail "the real-systemd gate exited ${status}, expected 137"
+  timeout 30 tail --pid="${sleep_pid}" -f /dev/null \
+    || fail "the real-systemd gate left the process of the killed cargo running"
+  # systemd collects the empty scope; wait for that one scope, within a bound.
+  # shellcheck disable=SC2016  # it must expand in the waiting shell
+  timeout 30 bash -c 'until [[ -z "$(systemctl --user list-units --plain --no-legend "$1")" ]]; do sleep 0.1; done' _ "${scope}" \
+    || fail "the real-systemd gate left ${scope} behind"
+  rm -rf "${dir}"
+  echo "netns-test-gate-contract: real-systemd case OK"
+}
+real_systemd_case
 
 echo "netns-test-gate-contract: OK targets=$(grep -c . <<<"${TARGETS}") timeout-cleanup=scoped"
