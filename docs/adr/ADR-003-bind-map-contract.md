@@ -547,3 +547,12 @@ this repo: `src/net/socket.rs` (`DeviceBinder`), `src/net/spec.rs`
 (`UplinkSpec`/`SocketKey`), `src/net/egress.rs` (ifindex staleness),
 `src/net/route.rs` + `src/sender/egress_tick.rs` (the read-only route invariant), and
 `src/stats.rs` + `src/telemetry_doc.rs` (the telemetry echo).
+
+An uplink rebuild retires the old `bind_observation` when it starts, but installs
+the replacement socket and its binding together only after the open succeeds. A
+failed open leaves a stale binding eligible for the existing paced rebind, but
+does not mark an otherwise healthy binding stale solely because opening a new
+socket failed at the same ifindex. It never restores the retired observation.
+After a successful egress rebind, housekeeping runs the existing per-link
+registration policy in the same tick. A loopback regression witnesses REG2 and
+the returning REG3 on the first replacement socket without another rebuild.

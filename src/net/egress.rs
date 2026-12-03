@@ -372,6 +372,32 @@ impl EgressLifecycle {
         }
     }
 
+    /// Retire the old receipt, but leave a resolved replacement private until
+    /// its socket opens. A failed open must not clear a pending rebind.
+    pub(crate) fn prepare_rebind(
+        &mut self,
+        resolver: &dyn IfaceResolver,
+    ) -> Result<Self, EgressFault> {
+        self.retire_observation();
+        let mut replacement = Self::for_spec(self.iface.as_ref());
+        #[cfg(target_os = "linux")]
+        {
+            replacement.birth_map = self.birth_map;
+        }
+        match replacement.resolve_for_bind(resolver) {
+            Ok(index) => {
+                self.state = replacement.state;
+                self.rebind_requested |= self.bound_ifindex != index;
+                Ok(replacement)
+            }
+            Err(fault) => {
+                // No device to retry against until the name returns.
+                *self = replacement;
+                Err(fault)
+            }
+        }
+    }
+
     /// Re-resolve without binding, to catch a replug the send path has not hit
     /// yet. A changed ifindex requests a rebind; a vanished interface removes
     /// the link, and its return requests a rebind.
