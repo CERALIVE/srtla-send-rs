@@ -36,6 +36,17 @@ impl UplinkBinder for MissingSource {
     }
 }
 
+#[derive(Default)]
+struct CountingSourceBinder(AtomicUsize);
+
+impl UplinkBinder for CountingSourceBinder {
+    fn bind(&self, socket: &socket2::Socket, ip: IpAddr) -> Result<()> {
+        SourceIpBinder.bind(socket, ip)?;
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 struct EgressWarnings(Arc<AtomicUsize>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EgressWarnings {
@@ -150,10 +161,17 @@ async fn the_first_successful_rebind_registers_on_its_new_socket() {
     let io = bond.conn_io.get_mut(&recovering).unwrap();
     let stale_after_failure = io.egress.needs_rebind();
     assert_eq!(io.socket.generation(), old_socket.generation());
-    io.binder = binder;
+    let retry_binder = Arc::new(CountingSourceBinder::default());
+    io.binder = retry_binder.clone();
 
     let retry_at = now + 1000;
     tick(&mut bond, retry_at).await;
+    // Count real binds for this uplink, not deltas in the process-wide generation counter.
+    assert_eq!(
+        retry_binder.0.load(Ordering::Relaxed),
+        1,
+        "the retry tick must bind exactly one replacement socket"
+    );
     let replacement = &bond.conn_io[&recovering].socket;
     let generation = replacement.generation();
     assert_ne!(generation, old_socket.generation());
