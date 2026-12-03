@@ -11,7 +11,7 @@ use srtla_core::utils::now_ms;
 use tracing::{debug, info, warn};
 
 use super::sequence::SequenceTracker;
-use super::uplink::{ConnIo, ConnIoMap};
+use super::uplink::{self, ConnIo, ConnIoMap};
 use crate::bind_map::EffectiveLink;
 use crate::net::{
     BatchUdpSocket, EgressLifecycle, ReceiverResolver, RouteHealth, SocketKey, SystemIfaceResolver,
@@ -152,13 +152,7 @@ impl ReloadPlan {
     #[cfg(unix)]
     pub(super) fn needs_handoff(&self, connections: &[SrtlaConnection], io: &ConnIoMap) -> bool {
         let now = now_ms();
-        let usable = |conn: &SrtlaConnection| {
-            conn.connected
-                && !conn.is_timed_out(now)
-                && io
-                    .get(&conn.conn_id)
-                    .is_some_and(|entry| !entry.egress.is_removed() && !entry.egress.needs_rebind())
-        };
+        let usable = |conn: &SrtlaConnection| uplink::has_live_registration(conn, io, now);
         connections.iter().any(usable)
             && !connections
                 .iter()

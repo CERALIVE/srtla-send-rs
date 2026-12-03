@@ -1,0 +1,209 @@
+use std::fs;
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+use srtla_protocol::SRTLA_TYPE_REG2;
+
+use super::fixture::{Fixture, IPV4, eventually};
+
+fn first_join_preceding_log(f: &Fixture) -> String {
+    // UDP may arrive before the sender finishes recording the attempt.
+    eventually("registration attempt after map apply", || {
+        let log = f.log();
+        let (_, applied) = log.split_once("connection changes applied successfully")?;
+        let (before_first_request, _) = applied.split_once("REG2 → uplink")?;
+        Some(before_first_request.to_owned())
+    })
+}
+
+#[test]
+fn applied_mapped_addition_joins_live_group_before_housekeeping_retry() {
+    let mut f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (old, group) = f.register_group();
+    let incumbent_epoch = f.stats()["links"][0]["srtla_ack_epoch"].clone();
+    f.data(1001, old);
+
+    f.write_map("127.0.0.1\n127.0.0.2\n", 2, &["incumbent", "added"]);
+    f.hup();
+    let (first, new) = f.recv_from(Duration::from_secs(8), |packet, peer| {
+        if peer == old {
+            assert!(!packet.starts_with(&SRTLA_TYPE_REG2.to_be_bytes()));
+        }
+        peer.ip() == Ipv4Addr::new(127, 0, 0, 2)
+    });
+    assert_eq!(
+        first, group,
+        "first datagram must be REG2 for the live group"
+    );
+    let before_first_request = first_join_preceding_log(&f);
+    assert!(
+        !before_first_request.contains("initial registration timed out; retrying"),
+        "first REG2 on the added socket came from housekeeping retry, not the applied reload"
+    );
+    eprintln!(
+        "wire first datagram from {new}: live group REG2 ({} bytes), before retry",
+        first.len()
+    );
+
+    // Withhold REG3 until we've observed data on the original source tuple.
+    f.data(1002, old);
+    f.confirm(new);
+    let joined = f.wait_stats(|s| s["active_links"] == 2);
+    assert_eq!(
+        f.log()
+            .split_once("connection changes applied successfully")
+            .unwrap()
+            .1
+            .matches("queueing REG2 for uplink ")
+            .count(),
+        1,
+        "reload must not send duplicate join requests"
+    );
+    assert_eq!(joined["links"][0]["srtla_ack_epoch"], incumbent_epoch);
+    assert_eq!(joined["links"][1]["link_id"], "added");
+    assert_eq!(joined["links"][1]["connected"], true);
+    assert_eq!(joined["bind_map_status"]["state"], "active");
+    eprintln!("RPC active_links=2, added link accepted REG3; incumbent epoch unchanged");
+    f.shutdown();
+    assert!(!f.path("stats").exists());
+}
+
+#[test]
+fn mapped_addition_before_a_live_group_waits_for_initial_registration() {
+    let mut f = Fixture::start(true, IPV4, Some("incumbent"));
+    let reg1 = f.reg1();
+    let old = reg1.1;
+
+    f.write_map("127.0.0.1\n::1\n", 2, &["incumbent", "added"]);
+    f.hup();
+    f.wait_log("fixture DNS enter 2");
+    f.release_dns();
+    f.wait_log("connection changes applied successfully");
+
+    // The IPv6 witness reads the first datagram, not the first matching one.
+    let group = f.reply_reg2(reg1);
+    f.finish_registration(&group, old);
+    f.register_ipv6(&group);
+    assert_eq!(
+        f.wait_stats(|s| s["active_links"] == 2)["links"][1]["link_id"],
+        "added"
+    );
+    f.shutdown();
+}
+
+#[test]
+fn mapped_addition_retries_normally_after_an_immediate_send_failure() {
+    let mut f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (old, group) = f.register_group();
+    fs::write(f.path("fail-v6-reg2"), []).unwrap();
+    f.write_map("127.0.0.1\n::1\n", 2, &["incumbent", "added"]);
+    f.hup();
+    f.wait_log("fixture DNS enter 2");
+    f.release_dns();
+    f.wait_log("Failed to send REG2 to added uplink");
+    f.data(1003, old);
+
+    f.register_ipv6(&group);
+    let joined = f.wait_stats(|s| s["active_links"] == 2);
+    assert_eq!(joined["bind_map_status"]["state"], "active");
+    assert_eq!(joined["links"][1]["link_id"], "added");
+    let log = f.log();
+    let (_, failed) = log
+        .split_once("fixture rejected one IPv6 REG2 send")
+        .unwrap();
+    assert!(failed.contains("initial registration timed out; retrying"));
+    f.shutdown();
+}
+
+#[test]
+fn mapped_addition_joins_between_first_reg3_and_housekeeping_refresh() {
+    let mut f = Fixture::start(true, IPV4, Some("incumbent"));
+    let reg1 = f.reg1();
+    let old = reg1.1;
+    f.write_map("127.0.0.1\n::1\n", 2, &["incumbent", "added"]);
+    f.hup();
+    f.wait_log("uplink changes queued for next processing cycle");
+    fs::write(f.path("freeze-clock"), []).unwrap();
+    let group = f.reply_reg2(reg1);
+    f.finish_registration(&group, old);
+    f.wait_log("fixture DNS enter 2");
+    f.wait_log("REG3 from uplink");
+    f.release_dns();
+    f.wait_log("connection changes applied successfully");
+
+    let log = f.log();
+    let (before_apply, _) = log
+        .split_once("connection changes applied successfully")
+        .unwrap();
+    assert!(before_apply.contains("fixture paused the housekeeping clock on incumbent REG2"));
+    assert!(before_apply.contains("REG3 from uplink"));
+    assert!(!before_apply.contains("connection established (active=1)"));
+    eprintln!("ordering: incumbent REG3, mapped apply, no housekeeping active=1 refresh");
+    fs::remove_file(f.path("freeze-clock")).unwrap();
+    f.data(1010, old);
+    f.register_ipv6(&group);
+    let before_join = first_join_preceding_log(&f);
+    assert!(
+        !before_join.contains("initial registration timed out; retrying"),
+        "apply after incumbent REG3 missed the live join until housekeeping retry"
+    );
+    assert_eq!(
+        f.wait_stats(|s| s["active_links"] == 2)["links"][1]["link_id"],
+        "added"
+    );
+    f.shutdown();
+}
+
+#[test]
+fn pending_mapped_join_does_not_hold_incumbent_data_or_a_ready_sibling() {
+    let mut f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (old, group) = f.register_group();
+    fs::write(f.path("pending-v6-reg2"), []).unwrap();
+    f.write_map(
+        "127.0.0.1\n::1\n127.0.0.2\n",
+        2,
+        &["incumbent", "pending", "ready"],
+    );
+    f.hup();
+    f.wait_log("fixture DNS enter 2");
+    f.release_dns();
+    // Do not use wait_log() here: its keepalive service drains IPv4 and
+    // could consume the ready sibling's first packet.
+    eventually("IPv6 REG2 WouldBlock", || {
+        f.log()
+            .contains("fixture made IPv6 REG2 pending")
+            .then_some(())
+    });
+
+    let data = f.send_data(1011);
+    let v4_sibling = Ipv4Addr::new(127, 0, 0, 2);
+    let wait = |data_seen: bool, reg_seen: bool| {
+        f.recv_from(Duration::from_secs(2), |p, peer| {
+            (!data_seen && p == data) || (!reg_seen && peer.ip() == v4_sibling)
+        })
+    };
+    eprintln!("waiting for incumbent DATA and sibling's first datagram while IPv6 REG2 is pending");
+    let first = wait(false, false);
+    let second = wait(first.0 == data, first.1.ip() == v4_sibling);
+    let (media, sibling) = if first.0 == data {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    f.ack_data(1011, old, (&media.0, media.1));
+    assert_eq!(
+        sibling.0, group,
+        "ready sibling's first datagram must be live-group REG2"
+    );
+    assert!(f.path("pending-v6-reg2").exists());
+    eprintln!(
+        "wire ready sibling REG2 from {} while IPv6 write was pending",
+        sibling.1
+    );
+    f.confirm(sibling.1);
+    f.register_ipv6(&group);
+    let active = f.wait_stats(|s| s["active_links"] == 3);
+    assert_eq!(active["links"][1]["link_id"], "pending");
+    assert_eq!(active["links"][2]["link_id"], "ready");
+    f.shutdown();
+}

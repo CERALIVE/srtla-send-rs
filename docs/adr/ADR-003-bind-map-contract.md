@@ -411,6 +411,16 @@ old sockets, registration and weights alone. An alias error does not trigger
 an automatic retry. When comparing a corrected pair, neither a failed
 replacement nor a partial startup is a committed generation.
 
+When a coherent reload applies directly and retains a usable registered uplink,
+each new socket starts a REG2 send for that group when the map is applied. The
+sender uses the retained uplink's accepted registration, even before the next
+housekeeping refresh. Each send waits for writability independently of other
+additions and forwarding. The first-send window is bounded by `REG3_TIMEOUT`;
+an adopted newer map read, a group change, or socket retirement cancels stale
+work before it can send or arm registration. Retained sockets do not
+re-register. The existing driver still owns initial registration and normal
+retries after a failed, expired, or unanswered send.
+
 If a coherent reload would remove every usable registered uplink, the sender
 keeps the incumbent pool forwarding until a wanted staged socket registers on
 the current group. A wanted usable registered survivor needs no confirmation.

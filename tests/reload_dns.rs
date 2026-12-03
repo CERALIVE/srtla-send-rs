@@ -1,6 +1,8 @@
-//! The actual sender process, with only hostname resolution interposed.
+//! The actual sender on loopback, with fixture-controlled DNS, time and send faults.
 #![cfg(target_os = "linux")]
 
+#[path = "reload_dns/additions.rs"]
+mod additions;
 #[path = "reload_dns/fixture.rs"]
 mod fixture;
 #[path = "reload_dns/handoff.rs"]

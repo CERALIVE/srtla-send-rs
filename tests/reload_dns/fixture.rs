@@ -121,6 +121,15 @@ impl Fixture {
             .env("RELOAD_FIXTURE_RELEASE", root.join("release"))
             .env("RELOAD_FIXTURE_IPV4_ONLY", root.join("v4-only"))
             .env("RELOAD_FIXTURE_MOVE", root.join("move"))
+            .env("RELOAD_FIXTURE_FAIL_IPV6_REG2", root.join("fail-v6-reg2"))
+            .env(
+                "RELOAD_FIXTURE_PENDING_IPV6_REG2",
+                root.join("pending-v6-reg2"),
+            )
+            .env(
+                "RELOAD_FIXTURE_FREEZE_AFTER_REG2",
+                root.join("freeze-clock"),
+            )
             .env("RUST_LOG", "debug")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -340,10 +349,19 @@ impl Fixture {
     }
 
     pub fn data(&self, seq: u32, peer: SocketAddr) {
+        let frame = self.send_data(seq);
+        let (received, from) = self.recv(Duration::from_millis(500), |p| p == frame);
+        self.ack_data(seq, peer, (&received, from));
+    }
+
+    pub fn send_data(&self, seq: u32) -> [u8; PAYLOAD] {
         let mut frame = [0; PAYLOAD];
         frame[..4].copy_from_slice(&seq.to_be_bytes());
         self.encoder.send_to(&frame, self.srt).unwrap();
-        let (received, from) = self.recv(Duration::from_millis(500), |p| p == frame);
+        frame
+    }
+
+    pub fn ack_data(&self, seq: u32, peer: SocketAddr, (received, from): (&[u8], SocketAddr)) {
         assert_eq!(from, peer);
         assert_eq!(received.len(), PAYLOAD);
         let mut ack = [0; 8];

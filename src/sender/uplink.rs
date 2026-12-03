@@ -85,6 +85,15 @@ impl ConnIo {
 /// `HashMap` (not a concurrent map) is both correct and cheapest.
 pub type ConnIoMap = HashMap<ConnectionId, ConnIo>;
 
+#[cfg(unix)]
+pub(super) fn has_live_registration(conn: &SrtlaConnection, io: &ConnIoMap, now: u64) -> bool {
+    conn.connected
+        && !conn.is_timed_out(now)
+        && io
+            .get(&conn.conn_id)
+            .is_some_and(|entry| !entry.egress.is_removed() && !entry.egress.needs_rebind())
+}
+
 pub struct UplinkPacket {
     pub conn_id: ConnectionId,
     /// [`BatchUdpSocket::generation`] of the socket that received it. A link
