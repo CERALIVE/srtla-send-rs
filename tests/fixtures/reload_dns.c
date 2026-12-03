@@ -1,6 +1,7 @@
-/* Test-only, fail-closed getaddrinfo for the Linux loopback process tests. */
+/* Test-only DNS and send fault injection for the Linux loopback process tests. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <netdb.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -8,6 +9,65 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+static atomic_llong frozen_ns;
+static const char *clock_gate;
+
+int clock_gettime(clockid_t clock, struct timespec *time)
+{
+    int (*next)(clockid_t, struct timespec *) = dlsym(RTLD_NEXT, "clock_gettime");
+    long long frozen = atomic_load(&frozen_ns);
+    if (clock == CLOCK_MONOTONIC && frozen && access(clock_gate, F_OK) == 0) {
+        time->tv_sec = frozen / 1000000000;
+        time->tv_nsec = frozen % 1000000000;
+        return 0;
+    }
+    return next(clock, time);
+}
+
+ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+               const struct sockaddr *addr, socklen_t addrlen)
+{
+    const char *fault = getenv("RELOAD_FIXTURE_FAIL_IPV6_REG2");
+    const unsigned char *pkt = buf;
+    int reg2 = addr && len == 258 && pkt[0] == 0x92 && pkt[1] == 0x01;
+    if (reg2 && addrlen >= sizeof(struct sockaddr_in6) && addr->sa_family == AF_INET6) {
+        if (fault && unlink(fault) == 0) {
+            fputs("fixture rejected one IPv6 REG2 send\n", stderr);
+            errno = EACCES;
+            return -1;
+        }
+        const char *hold = getenv("RELOAD_FIXTURE_PENDING_IPV6_REG2");
+        // Park only the first IPv6 socket. The real retry on a replacement
+        // socket must run without the injected backpressure.
+        static in_port_t held_port;
+        struct sockaddr_in6 local;
+        socklen_t size = sizeof(local);
+        if (hold && access(hold, F_OK) == 0 &&
+            getsockname(fd, (struct sockaddr *)&local, &size) == 0 &&
+            (!held_port || local.sin6_port == held_port)) {
+            if (!held_port) {
+                held_port = local.sin6_port;
+                fprintf(stderr, "fixture made IPv6 REG2 pending on port %u\n", ntohs(held_port));
+            }
+            errno = EAGAIN;
+            return -1;
+        }
+    }
+    ssize_t (*next)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) =
+        dlsym(RTLD_NEXT, "sendto");
+    const char *freeze = getenv("RELOAD_FIXTURE_FREEZE_AFTER_REG2");
+    if (reg2 && freeze && addr->sa_family == AF_INET && access(freeze, F_OK) == 0 &&
+        !atomic_load(&frozen_ns)) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+            clock_gate = freeze;
+            atomic_store(&frozen_ns, (long long)now.tv_sec * 1000000000 + now.tv_nsec);
+            fputs("fixture paused the housekeeping clock on incumbent REG2\n", stderr);
+        }
+    }
+    return next(fd, buf, len, flags, addr, addrlen);
+}
 
 int getaddrinfo(const char *name, const char *port, const struct addrinfo *hints,
                 struct addrinfo **result)

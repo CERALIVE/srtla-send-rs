@@ -196,11 +196,19 @@ impl SrtlaRegistrationManager {
     /// must be able to complete a fresh handshake. Only the broadcast in
     /// [`Self::reg_driver_pending_sends`] skips established links.
     pub fn build_reg2(&mut self, conn_id: u64) -> [u8; SRTLA_TYPE_REG2_LEN] {
-        let pkt = self.current_group_reg2();
+        self.note_reg2_attempt(conn_id);
+        self.current_group_reg2()
+    }
+
+    /// Arm the existing grant for a REG2 send that was attempted, even on a
+    /// hard send error. A socket still waiting for readiness has not attempted it.
+    pub fn note_reg2_attempt(&mut self, conn_id: u64) {
         debug!("queueing REG2 for uplink {:x}", conn_id);
-        info!("REG2 → uplink {:x} ({} bytes)", conn_id, pkt.len());
+        info!(
+            "REG2 → uplink {:x} ({} bytes)",
+            conn_id, SRTLA_TYPE_REG2_LEN
+        );
         self.arm_reg3_grant(conn_id);
-        pkt
     }
 
     /// Build a join request without mutating the live registration grants.
@@ -524,6 +532,11 @@ impl SrtlaRegistrationManager {
 
     pub fn pending_reg2_conn(&self) -> Option<u64> {
         self.pending_reg2_conn
+    }
+
+    /// A group start or its broadcast still owns the registration sends.
+    pub fn group_registration_in_progress(&self) -> bool {
+        self.pending_reg2_conn.is_some() || self.broadcast_reg2_pending
     }
 
     pub fn clear_pending_if_timed_out(&mut self, now_ms_value: u64) -> Option<u64> {

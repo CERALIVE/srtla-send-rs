@@ -12,6 +12,8 @@ mod rehome;
 mod reload;
 #[cfg(unix)]
 mod reload_dns;
+#[cfg(unix)]
+mod reload_join;
 pub(crate) use reload::{normalise_link_weights, parse_ip_line};
 mod sequence;
 mod status;
@@ -384,6 +386,8 @@ pub async fn run_sender_with_config(
     let mut pending_map: Option<links::MapUpdate> = None;
     #[cfg(unix)]
     let mut pending_handoff: Option<handoff::Handoff> = None;
+    #[cfg(unix)]
+    let mut reload_join = None;
     // Weak-link classifier. Its per-link `weak` verdict is consumed by
     // Enhanced selection as an admission gate.
     let mut weak_link_filter = srtla_core::selection::classifier::WeakLinkFilter::new();
@@ -504,7 +508,19 @@ pub async fn run_sender_with_config(
                                 }
                             }
                         }
-                        Ok(staged) => commit_reload!(plan, staged, Some(update)),
+                        Ok(staged) => {
+                            let added: SmallVec<_, 4> = staged
+                                .iter()
+                                .flatten()
+                                .map(|(conn, _)| conn.conn_id)
+                                .collect();
+                            commit_reload!(plan, staged, Some(update));
+                            reload_join = reload_join::ReloadJoin::start(
+                                &added,
+                                (&connections, &conn_io),
+                                (link_source.adopted_order(), rehome.rehome_count(), &reg),
+                            );
+                        }
                         Err(error) => {
                             warn!("mapped reload refused; retaining live sockets: {error:#}");
                             link_source.admission_failed();
@@ -831,6 +847,13 @@ pub async fn run_sender_with_config(
                 }
             };
             apply_prepared_reload!(plan, answer);
+        }
+        () = reload_join::finish(
+            &mut reload_join,
+            (&connections, &conn_io),
+            (link_source.adopted_order(), rehome.rehome_count(), &mut reg),
+        ) => {
+            reload_join = None;
         }
         result = handoff::next(&mut pending_handoff) => {
             check_reload_shutdown!();
