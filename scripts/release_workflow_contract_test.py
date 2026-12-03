@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 from typing import Final
@@ -251,6 +252,18 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertEqual(len(all_features), 1)
         self.assertTrue(all_features[0].has_arguments("--workspace"))
         self.assertTrue(all_features[0].is_bounded)
+
+    def test_every_ci_job_is_time_limited(self) -> None:
+        # Without a limit a hung step holds the run for GitHub's 360 minutes.
+        # BaseLoader keeps the literal text: safe_load reads 036 as octal 30.
+        with CI.open(encoding="utf-8") as workflow_file:
+            jobs = yaml.load(workflow_file, Loader=yaml.BaseLoader)["jobs"]
+        unbounded = [
+            job_id
+            for job_id, job in jobs.items()
+            if not re.fullmatch(r"[1-9]|[12][0-9]|30", job.get("timeout-minutes", ""))
+        ]
+        self.assertEqual(unbounded, [], "timeout-minutes must be a plain 1 to 30")
 
     def test_ci_declares_no_javascript_runtime(self) -> None:
         # Every gate here is Rust, Python-via-uv, or bash. A JS runtime in this
