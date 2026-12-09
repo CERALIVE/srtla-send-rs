@@ -473,6 +473,25 @@ pub async fn run_sender_with_config(
         };
     }
 
+    // Joins every added socket that is not registered yet, including the
+    // replacements that did not win a handoff.
+    #[cfg(unix)]
+    macro_rules! commit_mapped_reload {
+        ($plan:expr, $staged:expr, $update:expr) => {{
+            let added: SmallVec<_, 4> = $staged
+                .iter()
+                .flatten()
+                .map(|(conn, _)| conn.conn_id)
+                .collect();
+            commit_reload!($plan, $staged, Some($update));
+            reload_join = reload_join::ReloadJoin::start(
+                &added,
+                (&connections, &conn_io),
+                (link_source.adopted_order(), rehome.rehome_count(), &reg),
+            );
+        }};
+    }
+
     #[cfg(unix)]
     macro_rules! apply_prepared_reload {
         ($plan:expr, $answer:expr) => {{
@@ -508,19 +527,7 @@ pub async fn run_sender_with_config(
                                 }
                             }
                         }
-                        Ok(staged) => {
-                            let added: SmallVec<_, 4> = staged
-                                .iter()
-                                .flatten()
-                                .map(|(conn, _)| conn.conn_id)
-                                .collect();
-                            commit_reload!(plan, staged, Some(update));
-                            reload_join = reload_join::ReloadJoin::start(
-                                &added,
-                                (&connections, &conn_io),
-                                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-                            );
-                        }
+                        Ok(staged) => commit_mapped_reload!(plan, staged, update),
                         Err(error) => {
                             warn!("mapped reload refused; retaining live sockets: {error:#}");
                             link_source.admission_failed();
@@ -866,7 +873,7 @@ pub async fn run_sender_with_config(
                 match result {
                     Ok(()) => {
                         info!("mapped handoff confirmed on the current receiver group");
-                        commit_reload!(waiting.plan, waiting.staged, Some(waiting.update));
+                        commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
                     }
                     Err(error) => {
                         warn!("mapped handoff refused; retaining live sockets: {error:#}");

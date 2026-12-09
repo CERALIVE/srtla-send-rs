@@ -423,7 +423,12 @@ retries after a failed, expired, or unanswered send.
 
 If a coherent reload would remove every usable registered uplink, the sender
 keeps the incumbent pool forwarding until a wanted staged socket registers on
-the current group. A wanted usable registered survivor needs no confirmation.
+the current group. A wanted usable registered survivor needs no confirmation,
+with one exception: while a departing uplink has delivery proof from the last
+3 s (an SRTLA ACK or a keepalive echo on its own socket), the survivor needs
+such proof too, because inbound traffic alone keeps a link registered after its
+send path has died. Without it the reload waits on a staged socket, and with
+none staged it is refused.
 The bounded check sends ordinary REG2 with the existing group and requires a
 valid REG3 on that staged socket. A reply from the dialed endpoint is enough.
 A reply from a different address or port needs a fresh, exact echo of one
@@ -435,6 +440,10 @@ change, shutdown or deadline invalidates the attempt. Failed confirmation
 keeps the old generation and reports runtime degradation. A fresh `SIGHUP`
 can try the same pair again; there is no automatic retry. Registration does
 not confirm sustained media delivery or physical adapter identity.
+
+The first staged socket to register commits the switch. Every other staged
+socket is published unregistered and starts its own REG2 at once, as for a
+directly applied addition: its provisional replies are not kept.
 
 ### 6.3 ABSENT — `--bind-map` was not supplied
 

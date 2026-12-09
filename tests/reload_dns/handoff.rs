@@ -3,7 +3,10 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use srtla_protocol::{Keepalive, MIN_CONTROL_PKT_LEN, SRTLA_TYPE_REG_ERR, SRTLA_TYPE_REG3};
+use srtla_protocol::{
+    Keepalive, MIN_CONTROL_PKT_LEN, SRTLA_TYPE_ACK, SRTLA_TYPE_REG_ERR, SRTLA_TYPE_REG2,
+    SRTLA_TYPE_REG3,
+};
 
 use super::fixture::{Fixture, IPV4, PAYLOAD};
 
@@ -131,6 +134,62 @@ fn padded_relay_refusal_retains_the_old_link_without_waiting_for_timeout() {
         "the relay explicitly refused; sender reported a timeout instead: {}",
         f.log()
     );
+}
+
+const STANDBY_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
+
+#[test]
+fn only_a_delivering_survivor_may_retire_a_delivering_link() {
+    for standby_delivers in [false, true] {
+        let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
+        let (incumbent, group) = f.register_group();
+        // Echo only the incumbent, so the standby stays registered without proof.
+        f.keepalive_peer(incumbent);
+        f.data(861, incumbent);
+        let standby = f.replacement_reg2(&group, STANDBY_IP);
+        f.confirm(standby);
+        f.wait_stats(|s| s["active_links"] == 2);
+        if standby_delivers {
+            f.padded_reply(standby, SRTLA_TYPE_ACK);
+            f.wait_next_stats(|_| true);
+        }
+
+        f.write_map("127.0.0.3\n", 2, &["standby"]);
+        f.hup();
+        let decided = f.wait_stats(|s| {
+            s["total_links"] == 1 || s["disposition"]["state"] == "retained_last_valid"
+        });
+        let links = if standby_delivers { 1 } else { 2 };
+        assert_eq!(decided["total_links"], links, "delivers={standby_delivers}");
+    }
+}
+
+#[test]
+fn replacements_that_lose_the_handoff_race_are_joined_after_commit() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    f.register_group();
+    f.write_map("127.0.0.2\n127.0.0.3\n", 2, &["first", "second"]);
+    f.hup();
+    let reg2_from = |ip: Option<Ipv4Addr>| {
+        f.recv_from(Duration::from_secs(2), move |packet, from| {
+            packet.starts_with(&SRTLA_TYPE_REG2.to_be_bytes())
+                && ip.map_or(from.ip() != Ipv4Addr::LOCALHOST, |ip| from.ip() == ip)
+        })
+        .1
+    };
+    let winner = reg2_from(None);
+    let loser_ip = if winner.ip() == NEW_IP {
+        STANDBY_IP
+    } else {
+        NEW_IP
+    };
+    let loser = reg2_from(Some(loser_ip));
+
+    f.confirm(winner);
+    // The same socket asks again: no rebuild and no wait for a link timeout.
+    assert_eq!(reg2_from(Some(loser_ip)), loser);
+    f.confirm(loser);
+    f.wait_stats(|s| s["active_links"] == 2);
 }
 
 #[test]
