@@ -398,7 +398,7 @@ impl Fixture {
         }
     }
 
-    fn echo_keepalive(&self, packet: &[u8], from: SocketAddr) {
+    pub fn echo_keepalive(&self, packet: &[u8], from: SocketAddr) {
         if self.peer.get().is_none_or(|peer| from == peer)
             && packet.starts_with(&SRTLA_TYPE_KEEPALIVE.to_be_bytes())
         {

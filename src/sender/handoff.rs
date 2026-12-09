@@ -53,10 +53,8 @@ impl Handoff {
         let (order, epoch, reg) = authority;
         let request = reg.current_group_reg2();
         let asked_ms = now_ms();
-        let kept_link = live
-            .0
-            .iter()
-            .any(|c| plan.keeps(c.conn_id) && has_live_registration(c, live.1, asked_ms));
+        // One still joining counts: it can finish within the deadline.
+        let kept_link = live.0.iter().any(|c| plan.keeps(c.conn_id));
         let deadline = Instant::now() + Duration::from_secs(REG3_TIMEOUT);
         let mut joins = SmallVec::<JoinAttempt, 4>::new();
         for (index, (_, io)) in staged
@@ -174,20 +172,23 @@ impl Handoff {
             && super::connections::pinned_remotes(live.0, live.1) == self.plan.pinned
     }
 
-    /// A link the new map keeps has delivered since the switch was asked for.
-    /// Older proof says nothing about a path that has since died.
-    pub(super) fn kept_link_delivered(
+    /// The switch is safe without a staged join: a kept link has carried a
+    /// keepalive sent after it was asked for, or nothing it drops still works.
+    /// An older reply says nothing about a path that has since died.
+    pub(super) fn ready_without_join(
         &self,
         live: (&[SrtlaConnection], &ConnIoMap),
         authority: (u64, u64, &SrtlaRegistrationManager),
     ) -> bool {
         let (order, epoch, reg) = authority;
         let now = now_ms();
-        live.0.iter().any(|c| {
-            c.last_ack_or_rtt_sample_ms > self.asked_ms
+        let delivered = live.0.iter().any(|c| {
+            c.echoed_keepalive_sent_ms > self.asked_ms
                 && self.plan.keeps(c.conn_id)
                 && has_live_registration(c, live.1, now)
-        }) && order == self.order
+        });
+        (delivered || !self.plan.needs_handoff(live.0, live.1))
+            && order == self.order
             && Instant::now() < self.deadline
             && self.same_bond(live, epoch, reg)
     }

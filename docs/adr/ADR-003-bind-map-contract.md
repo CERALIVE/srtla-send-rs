@@ -423,11 +423,12 @@ retries after a failed, expired, or unanswered send.
 
 If a coherent reload would remove any usable registered uplink, the sender
 keeps the incumbent pool forwarding until a wanted staged socket registers on
-the current group or a wanted survivor shows delivery (an SRTLA ACK or a
-keepalive echo on its own socket) newer than the reload. Registration alone is
+the current group, a wanted survivor receives the echo of a keepalive it sent
+after the reload, or no dropped uplink is usable any more. Registration alone is
 not enough: inbound traffic keeps a link registered after its send path has
-died, and older proof says nothing about that. A healthy survivor answers
-within about one keepalive interval. With neither by the deadline, the reload is
+died, and a reply to an earlier packet says nothing about that. A survivor that
+is still joining may finish within the deadline; a healthy one answers within
+about one keepalive interval. With none of these by the deadline, the reload is
 refused.
 The bounded check sends ordinary REG2 with the existing group and requires a
 valid REG3 on that staged socket. A reply from the dialed endpoint is enough.

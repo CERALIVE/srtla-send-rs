@@ -553,14 +553,14 @@ pub async fn run_sender_with_config(
             loop {
                 #[cfg(unix)]
                 if pending_handoff.as_ref().is_some_and(|waiting| {
-                    waiting.kept_link_delivered(
+                    waiting.ready_without_join(
                         (&connections, &conn_io),
                         (link_source.adopted_order(), rehome.rehome_count(), &reg),
                     )
                 }) && let Some(waiting) = pending_handoff.take()
                 {
                     check_reload_shutdown!();
-                    info!("mapped handoff confirmed by a kept link");
+                    info!("mapped handoff safe without a new join");
                     commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
                 }
                 let needs_batch_timer = connections.iter().any(|c| c.needs_flush_timer());

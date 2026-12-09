@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use srtla_protocol::{
-    Keepalive, MIN_CONTROL_PKT_LEN, SRTLA_TYPE_ACK, SRTLA_TYPE_REG_ERR, SRTLA_TYPE_REG2,
-    SRTLA_TYPE_REG3,
+    Keepalive, MIN_CONTROL_PKT_LEN, SRTLA_TYPE_REG_ERR, SRTLA_TYPE_REG2, SRTLA_TYPE_REG3,
 };
 
 use super::fixture::{Fixture, IPV4, PAYLOAD};
@@ -139,23 +138,24 @@ fn padded_relay_refusal_retains_the_old_link_without_waiting_for_timeout() {
 const STANDBY_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 
 #[test]
-fn a_kept_link_must_deliver_after_the_reload_before_a_link_is_dropped() {
-    for delivers_after in [false, true] {
+fn only_a_reply_to_a_keepalive_sent_after_the_reload_drops_a_link() {
+    for answers_after in [false, true] {
         let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
         let (_, group) = f.register_group();
         let standby = f.replacement_reg2(&group, STANDBY_IP);
         f.confirm(standby);
-        f.wait_stats(|s| s["active_links"] == 2);
-        // Proof from before the reload says nothing about the path now.
-        f.padded_reply(standby, SRTLA_TYPE_ACK);
-        f.wait_next_stats(|_| true);
+        let (earlier, _) = f.recv_from(Duration::from_secs(3), |packet, peer| {
+            peer == standby && Keepalive::is_keepalive(packet)
+        });
 
         f.write_map("127.0.0.3\n", 2, &["standby"]);
         f.hup();
         f.wait_log("waiting for a replacement to deliver");
-        assert_eq!(f.stats()["total_links"], 2);
-        if delivers_after {
-            f.padded_reply(standby, SRTLA_TYPE_ACK);
+        // Its path may have died after this one left.
+        f.echo_keepalive(&earlier, standby);
+        assert_eq!(f.wait_next_stats(|_| true)["total_links"], 2);
+        if answers_after {
+            f.keepalive_peer(standby);
             let applied = f.wait_stats(|s| s["total_links"] == 1);
             assert_eq!(applied["links"][0]["link_id"], "standby");
             assert_eq!(applied["bind_map_status"]["state"], "active");
@@ -164,6 +164,21 @@ fn a_kept_link_must_deliver_after_the_reload_before_a_link_is_dropped() {
             assert_eq!(refused["total_links"], 2);
         }
     }
+}
+
+#[test]
+fn a_kept_link_that_is_still_joining_is_waited_for() {
+    let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
+    let (_, group) = f.register_group();
+    let standby = f.replacement_reg2(&group, STANDBY_IP);
+
+    f.write_map("127.0.0.3\n", 2, &["standby"]);
+    f.hup();
+    f.wait_log("waiting for a replacement to deliver");
+    f.confirm(standby);
+    f.keepalive_peer(standby);
+    let applied = f.wait_stats(|s| s["total_links"] == 1);
+    assert_eq!(applied["links"][0]["link_id"], "standby");
 }
 
 #[test]

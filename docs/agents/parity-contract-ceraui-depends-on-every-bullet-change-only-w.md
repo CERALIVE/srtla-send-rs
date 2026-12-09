@@ -127,7 +127,7 @@
   handoff's other replacements start the same way once the first one commits.
   Initial group registration and normal retries keep their existing send paths.
 - A mapped reload that drops a registered link waits for a staged replacement to
-  register or a kept link to deliver after the request, else it is refused
+  register or a kept link to echo a keepalive sent after the request, else it is refused
   (ADR-003 §6).
 - **IP-list reload (`SIGHUP`)** keeps surviving uplinks' sockets and registrations (no
   re-handshake) and rebuilds the pool in file order. A reload resolving to zero valid
