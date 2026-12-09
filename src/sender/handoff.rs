@@ -1,4 +1,5 @@
-//! The provisional registration wait never publishes a staged socket to the
+//! A switch that drops a registered link waits for a staged socket to register
+//! or a kept link to deliver. The wait never publishes a staged socket to the
 //! live reader, registration manager, scheduler or telemetry.
 
 use std::future::{Future, pending, poll_fn};
@@ -19,7 +20,7 @@ use tokio::time::{Duration, Instant, timeout_at};
 
 use super::connections::{ReloadPlan, StagedUplinks};
 use super::links::MapUpdate;
-use super::uplink::ConnIoMap;
+use super::uplink::{ConnIoMap, has_live_registration};
 
 type Request = [u8; SRTLA_TYPE_REG2_LEN];
 type JoinAttempt = Pin<Box<dyn Future<Output = Result<Witness>> + Send>>;
@@ -31,6 +32,7 @@ pub(super) struct Handoff {
     pub order: u64,
     pub epoch: u64,
     request: Request,
+    asked_ms: u64,
     deadline: Instant,
     attempt: JoinAttempt,
 }
@@ -44,11 +46,17 @@ pub(super) struct Witness {
 impl Handoff {
     pub(super) fn new(
         work: (ReloadPlan, StagedUplinks, MapUpdate),
+        live: (&[SrtlaConnection], &ConnIoMap),
         authority: (u64, u64, &SrtlaRegistrationManager),
     ) -> Result<Self> {
         let (plan, staged, update) = work;
         let (order, epoch, reg) = authority;
         let request = reg.current_group_reg2();
+        let asked_ms = now_ms();
+        let kept_link = live
+            .0
+            .iter()
+            .any(|c| plan.keeps(c.conn_id) && has_live_registration(c, live.1, asked_ms));
         let deadline = Instant::now() + Duration::from_secs(REG3_TIMEOUT);
         let mut joins = SmallVec::<JoinAttempt, 4>::new();
         for (index, (_, io)) in staged
@@ -110,8 +118,8 @@ impl Handoff {
             }));
         }
         ensure!(
-            !joins.is_empty(),
-            "no new staged socket can replace the last registered path"
+            !joins.is_empty() || kept_link,
+            "no link in the new map can replace the ones it drops"
         );
         // These futures run only while selected, and dropping them relinquishes
         // all provisional reads before handing the sockets to live readers.
@@ -129,7 +137,8 @@ impl Handoff {
                         Poll::Pending => index += 1,
                     }
                 }
-                if joins.is_empty() {
+                // A kept link is judged by the owner; the deadline bounds that wait.
+                if joins.is_empty() && !kept_link {
                     Poll::Ready(None)
                 } else {
                     Poll::Pending
@@ -148,6 +157,7 @@ impl Handoff {
             order,
             epoch,
             request,
+            asked_ms,
             deadline,
             attempt,
         })
@@ -162,6 +172,24 @@ impl Handoff {
         epoch == self.epoch
             && self.request == reg.current_group_reg2()
             && super::connections::pinned_remotes(live.0, live.1) == self.plan.pinned
+    }
+
+    /// A link the new map keeps has delivered since the switch was asked for.
+    /// Older proof says nothing about a path that has since died.
+    pub(super) fn kept_link_delivered(
+        &self,
+        live: (&[SrtlaConnection], &ConnIoMap),
+        authority: (u64, u64, &SrtlaRegistrationManager),
+    ) -> bool {
+        let (order, epoch, reg) = authority;
+        let now = now_ms();
+        live.0.iter().any(|c| {
+            c.last_ack_or_rtt_sample_ms > self.asked_ms
+                && self.plan.keeps(c.conn_id)
+                && has_live_registration(c, live.1, now)
+        }) && order == self.order
+            && Instant::now() < self.deadline
+            && self.same_bond(live, epoch, reg)
     }
 
     pub(super) fn confirm(

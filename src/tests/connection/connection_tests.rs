@@ -1554,4 +1554,18 @@ mod tests {
         // Sent 200 ms before the clock read: a hard floor. The cap only rejects a foreign sample.
         assert!((200.0..1_000.0).contains(&rtt), "got {rtt}");
     }
+
+    #[test]
+    fn broadcast_feedback_cannot_stop_an_unregistered_link_from_retrying() {
+        let mut conn = SrtlaConnection::new_registering(
+            1,
+            "lost REG3".into(),
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            1_000,
+        );
+        // Long past any startup grace, with receiver feedback still arriving.
+        let later = 600_000;
+        conn.note_packet_received(later);
+        assert!(conn.is_timed_out(later));
+    }
 }

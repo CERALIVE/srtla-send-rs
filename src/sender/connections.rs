@@ -149,29 +149,21 @@ impl ReloadPlan {
         })
     }
 
+    /// A registered link is about to be dropped, so something else must show it
+    /// can carry the stream first.
     #[cfg(unix)]
     pub(super) fn needs_handoff(&self, connections: &[SrtlaConnection], io: &ConnIoMap) -> bool {
         let now = now_ms();
-        let usable = |conn: &SrtlaConnection| super::uplink::has_live_registration(conn, io, now);
-        let delivering = |conn: &SrtlaConnection| {
-            usable(conn)
-                && conn.last_ack_or_rtt_sample_ms != 0
-                && now.saturating_sub(conn.last_ack_or_rtt_sample_ms) < DELIVERY_PROOF_MS
-        };
-        let kept = |conn: &SrtlaConnection| self.claimed.contains(&Some(conn.conn_id));
-        // Inbound traffic alone keeps a link registered after its send path has
-        // died, so a delivering link is only given up for another one.
-        let gives_up_delivery = connections.iter().any(|c| !kept(c) && delivering(c));
-        connections.iter().any(usable)
-            && !connections
-                .iter()
-                .any(|c| kept(c) && usable(c) && (!gives_up_delivery || delivering(c)))
+        connections.iter().any(|conn| {
+            !self.keeps(conn.conn_id) && super::uplink::has_live_registration(conn, io, now)
+        })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn keeps(&self, conn_id: u64) -> bool {
+        self.claimed.contains(&Some(conn_id))
     }
 }
-
-/// Keepalives go out every `IDLE_TIME`, so this rides out two lost echoes.
-#[cfg(unix)]
-const DELIVERY_PROOF_MS: u64 = 3 * srtla_protocol::IDLE_TIME * 1000;
 
 fn ambiguous_mapped_keys(links: &[UplinkSpec]) -> HashSet<SocketKey> {
     let mut seen = HashSet::new();

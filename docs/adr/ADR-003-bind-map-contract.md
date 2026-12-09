@@ -421,14 +421,14 @@ work before it can send or arm registration. Retained sockets do not
 re-register. The existing driver still owns initial registration and normal
 retries after a failed, expired, or unanswered send.
 
-If a coherent reload would remove every usable registered uplink, the sender
+If a coherent reload would remove any usable registered uplink, the sender
 keeps the incumbent pool forwarding until a wanted staged socket registers on
-the current group. A wanted usable registered survivor needs no confirmation,
-with one exception: while a departing uplink has delivery proof from the last
-3 s (an SRTLA ACK or a keepalive echo on its own socket), the survivor needs
-such proof too, because inbound traffic alone keeps a link registered after its
-send path has died. Without it the reload waits on a staged socket, and with
-none staged it is refused.
+the current group or a wanted survivor shows delivery (an SRTLA ACK or a
+keepalive echo on its own socket) newer than the reload. Registration alone is
+not enough: inbound traffic keeps a link registered after its send path has
+died, and older proof says nothing about that. A healthy survivor answers
+within about one keepalive interval. With neither by the deadline, the reload is
+refused.
 The bounded check sends ordinary REG2 with the existing group and requires a
 valid REG3 on that staged socket. A reply from the dialed endpoint is enough.
 A reply from a different address or port needs a fresh, exact echo of one

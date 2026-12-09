@@ -516,9 +516,13 @@ pub async fn run_sender_with_config(
                         Ok(staged) if plan.needs_handoff(&connections, &conn_io) => {
                             match handoff::Handoff::new(
                                 (plan, staged, update),
+                                (&connections, &conn_io),
                                 (link_source.adopted_order(), rehome.rehome_count(), &reg),
                             ) {
-                                Ok(waiting) => pending_handoff = Some(waiting),
+                                Ok(waiting) => {
+                                    info!("mapped reload waiting for a replacement to deliver");
+                                    pending_handoff = Some(waiting);
+                                }
                                 Err(error) => {
                                     warn!(
                                         "mapped reload refused; retaining live sockets: {error:#}"
@@ -547,6 +551,18 @@ pub async fn run_sender_with_config(
     macro_rules! event_loop {
         ($($sighup_branch:tt)*) => {
             loop {
+                #[cfg(unix)]
+                if pending_handoff.as_ref().is_some_and(|waiting| {
+                    waiting.kept_link_delivered(
+                        (&connections, &conn_io),
+                        (link_source.adopted_order(), rehome.rehome_count(), &reg),
+                    )
+                }) && let Some(waiting) = pending_handoff.take()
+                {
+                    check_reload_shutdown!();
+                    info!("mapped handoff confirmed by a kept link");
+                    commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                }
                 let needs_batch_timer = connections.iter().any(|c| c.needs_flush_timer());
                 if needs_batch_timer && !batch_flush_armed {
                     batch_flush_sleep

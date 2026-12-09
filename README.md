@@ -228,6 +228,8 @@ IPv4 and IPv4-mapped spellings of the same address on one interface cannot be in
 
 When an applied mapped reload adds uplinks to an established group, each new socket starts joining immediately. A new socket waiting to send does not hold up working uplinks or other additions. Failed and unanswered joins still use the normal registration retry.
 
+A mapped reload that drops a working uplink first waits, for a few seconds, for a new uplink to join or a kept one to confirm delivery. If neither does, the reload is refused and the previous setup keeps sending; send `SIGHUP` again once the new link answers.
+
 ### Capability probe
 
 A supervisor has to decide **before spawning** whether the installed binary understands the optional flags. `--capabilities-json` answers that:

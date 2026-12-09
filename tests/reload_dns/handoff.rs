@@ -139,28 +139,30 @@ fn padded_relay_refusal_retains_the_old_link_without_waiting_for_timeout() {
 const STANDBY_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 
 #[test]
-fn only_a_delivering_survivor_may_retire_a_delivering_link() {
-    for standby_delivers in [false, true] {
+fn a_kept_link_must_deliver_after_the_reload_before_a_link_is_dropped() {
+    for delivers_after in [false, true] {
         let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
-        let (incumbent, group) = f.register_group();
-        // Echo only the incumbent, so the standby stays registered without proof.
-        f.keepalive_peer(incumbent);
-        f.data(861, incumbent);
+        let (_, group) = f.register_group();
         let standby = f.replacement_reg2(&group, STANDBY_IP);
         f.confirm(standby);
         f.wait_stats(|s| s["active_links"] == 2);
-        if standby_delivers {
-            f.padded_reply(standby, SRTLA_TYPE_ACK);
-            f.wait_next_stats(|_| true);
-        }
+        // Proof from before the reload says nothing about the path now.
+        f.padded_reply(standby, SRTLA_TYPE_ACK);
+        f.wait_next_stats(|_| true);
 
         f.write_map("127.0.0.3\n", 2, &["standby"]);
         f.hup();
-        let decided = f.wait_stats(|s| {
-            s["total_links"] == 1 || s["disposition"]["state"] == "retained_last_valid"
-        });
-        let links = if standby_delivers { 1 } else { 2 };
-        assert_eq!(decided["total_links"], links, "delivers={standby_delivers}");
+        f.wait_log("waiting for a replacement to deliver");
+        assert_eq!(f.stats()["total_links"], 2);
+        if delivers_after {
+            f.padded_reply(standby, SRTLA_TYPE_ACK);
+            let applied = f.wait_stats(|s| s["total_links"] == 1);
+            assert_eq!(applied["links"][0]["link_id"], "standby");
+            assert_eq!(applied["bind_map_status"]["state"], "active");
+        } else {
+            let refused = f.wait_stats(|s| s["disposition"]["state"] == "retained_last_valid");
+            assert_eq!(refused["total_links"], 2);
+        }
     }
 }
 

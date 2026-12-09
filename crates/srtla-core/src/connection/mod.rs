@@ -938,13 +938,12 @@ impl SrtlaConnection {
 
     /// Record inbound liveness from any non-registration packet on this link.
     ///
-    /// Liveness only counts for a link that is registered, or has never been
-    /// (initial registration keeps its own grace/timeout handling). A link
-    /// that WAS established and is in recovery (`connected == false` until
-    /// REG3) stays timed out so housekeeping rebuilds its socket and re-sends
-    /// REG2 instead of parking it in limbo.
+    /// Only a registered link counts. An unregistered one must still time out so
+    /// housekeeping rebuilds its socket and re-sends REG2: the receiver
+    /// broadcasts SRT feedback to a link whose REG3 was lost, and counting that
+    /// would leave it unregistered for good.
     pub fn note_packet_received(&mut self, now_ms: u64) {
-        if self.connected || !self.reconnection.is_established() {
+        if self.connected {
             self.last_received = Some(now_ms);
         }
     }
