@@ -149,14 +149,19 @@ impl ReloadPlan {
         })
     }
 
+    /// A registered link is about to be dropped, so something else must show it
+    /// can carry the stream first.
     #[cfg(unix)]
     pub(super) fn needs_handoff(&self, connections: &[SrtlaConnection], io: &ConnIoMap) -> bool {
         let now = now_ms();
-        let usable = |conn: &SrtlaConnection| super::uplink::has_live_registration(conn, io, now);
-        connections.iter().any(usable)
-            && !connections
-                .iter()
-                .any(|conn| usable(conn) && self.claimed.contains(&Some(conn.conn_id)))
+        connections.iter().any(|conn| {
+            !self.keeps(conn.conn_id) && super::uplink::has_live_registration(conn, io, now)
+        })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn keeps(&self, conn_id: u64) -> bool {
+        self.claimed.contains(&Some(conn_id))
     }
 }
 

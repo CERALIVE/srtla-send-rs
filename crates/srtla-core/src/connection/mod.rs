@@ -337,6 +337,9 @@ pub struct SrtlaConnection {
     /// stale. `0` = no proof yet. Read only by the `stall_deselect` selection
     /// guard; never a liveness/timeout signal.
     pub last_ack_or_rtt_sample_ms: u64,
+    /// Send time of the newest keepalive echoed on this link. The proof stamp
+    /// above records arrival; this one dates the outbound trip.
+    pub echoed_keepalive_sent_ms: u64,
     /// Payload packets handed to this link since its last delivery proof
     /// ([`Self::last_ack_or_rtt_sample_ms`]). Reset only where that proof is
     /// stamped (and on a reset), never by NAKs or cumulative SRT ACKs: those
@@ -553,6 +556,7 @@ impl SrtlaConnection {
             last_received: None,
             last_keepalive_sent: None,
             last_ack_or_rtt_sample_ms: 0,
+            echoed_keepalive_sent_ms: 0,
             unproven_sends: 0,
             first_unproven_send_ms: 0,
             stall_gated: false,
@@ -938,13 +942,12 @@ impl SrtlaConnection {
 
     /// Record inbound liveness from any non-registration packet on this link.
     ///
-    /// Liveness only counts for a link that is registered, or has never been
-    /// (initial registration keeps its own grace/timeout handling). A link
-    /// that WAS established and is in recovery (`connected == false` until
-    /// REG3) stays timed out so housekeeping rebuilds its socket and re-sends
-    /// REG2 instead of parking it in limbo.
+    /// Counts for a registered link, and for a new one only during its startup
+    /// grace. The receiver broadcasts SRT feedback to a link whose REG3 was
+    /// lost, so counting it for longer would stop housekeeping from ever
+    /// re-sending REG2.
     pub fn note_packet_received(&mut self, now_ms: u64) {
-        if self.connected || !self.reconnection.is_established() {
+        if self.connected || self.reconnection.in_startup_grace(now_ms) {
             self.last_received = Some(now_ms);
         }
     }
@@ -1048,6 +1051,9 @@ impl SrtlaConnection {
         }
         if rtt::keepalive_echo_proves_delivery(data, now_ms) {
             self.note_delivery_proof(now_ms);
+            if let Some(sent_ms) = Keepalive::timestamp(data) {
+                self.echoed_keepalive_sent_ms = self.echoed_keepalive_sent_ms.max(sent_ms);
+            }
         }
     }
 
@@ -1291,6 +1297,7 @@ impl SrtlaConnection {
         // engagements over the link's life, and a reset is often the *result*
         // of the stall it just latched on.
         self.last_ack_or_rtt_sample_ms = 0;
+        self.echoed_keepalive_sent_ms = 0;
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
         self.stall_gated = false;

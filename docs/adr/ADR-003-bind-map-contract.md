@@ -421,9 +421,16 @@ work before it can send or arm registration. Retained sockets do not
 re-register. The existing driver still owns initial registration and normal
 retries after a failed, expired, or unanswered send.
 
-If a coherent reload would remove every usable registered uplink, the sender
+If a coherent reload would remove any usable registered uplink, the sender
 keeps the incumbent pool forwarding until a wanted staged socket registers on
-the current group. A wanted usable registered survivor needs no confirmation.
+the current group, a wanted survivor receives the echo of a keepalive it sent
+after the reload, or no dropped uplink is usable any more and no socket is
+still staged. Registration alone is
+not enough: inbound traffic keeps a link registered after its send path has
+died, and a reply to an earlier packet says nothing about that. A survivor that
+is still joining may finish within the deadline; a healthy one answers within
+about one keepalive interval. With none of these by the deadline, the reload is
+refused.
 The bounded check sends ordinary REG2 with the existing group and requires a
 valid REG3 on that staged socket. A reply from the dialed endpoint is enough.
 A reply from a different address or port needs a fresh, exact echo of one
@@ -435,6 +442,10 @@ change, shutdown or deadline invalidates the attempt. Failed confirmation
 keeps the old generation and reports runtime degradation. A fresh `SIGHUP`
 can try the same pair again; there is no automatic retry. Registration does
 not confirm sustained media delivery or physical adapter identity.
+
+The first staged socket to register commits the switch. Every other staged
+socket is published unregistered and starts its own REG2 at once, as for a
+directly applied addition: its provisional replies are not kept.
 
 ### 6.3 ABSENT — `--bind-map` was not supplied
 

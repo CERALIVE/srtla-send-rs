@@ -3,7 +3,9 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use srtla_protocol::{Keepalive, MIN_CONTROL_PKT_LEN, SRTLA_TYPE_REG_ERR, SRTLA_TYPE_REG3};
+use srtla_protocol::{
+    Keepalive, MIN_CONTROL_PKT_LEN, SRTLA_TYPE_REG_ERR, SRTLA_TYPE_REG2, SRTLA_TYPE_REG3,
+};
 
 use super::fixture::{Fixture, IPV4, PAYLOAD};
 
@@ -131,6 +133,101 @@ fn padded_relay_refusal_retains_the_old_link_without_waiting_for_timeout() {
         "the relay explicitly refused; sender reported a timeout instead: {}",
         f.log()
     );
+}
+
+const STANDBY_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
+
+#[test]
+fn only_a_reply_to_a_keepalive_sent_after_the_reload_drops_a_link() {
+    for answers_after in [false, true] {
+        let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
+        let (_, group) = f.register_group();
+        let standby = f.replacement_reg2(&group, STANDBY_IP);
+        f.confirm(standby);
+        let (earlier, _) = f.recv_from(Duration::from_secs(3), |packet, peer| {
+            peer == standby && Keepalive::is_keepalive(packet)
+        });
+
+        f.write_map("127.0.0.3\n", 2, &["standby"]);
+        f.hup();
+        f.wait_log("waiting for a replacement to deliver");
+        // Its path may have died after this one left.
+        f.send_to_peer(&earlier, standby);
+        assert_eq!(f.wait_next_stats(|_| true)["total_links"], 2);
+        if answers_after {
+            f.keepalive_peer(standby);
+            let applied = f.wait_stats(|s| s["total_links"] == 1);
+            assert_eq!(applied["links"][0]["link_id"], "standby");
+            assert_eq!(applied["bind_map_status"]["state"], "active");
+        } else {
+            let refused = f.wait_stats(|s| s["disposition"]["state"] == "retained_last_valid");
+            assert_eq!(refused["total_links"], 2);
+        }
+    }
+}
+
+#[test]
+fn a_kept_link_that_is_still_joining_is_waited_for() {
+    let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
+    let (_, group) = f.register_group();
+    let standby = f.replacement_reg2(&group, STANDBY_IP);
+
+    f.write_map("127.0.0.3\n", 2, &["standby"]);
+    f.hup();
+    f.wait_log("waiting for a replacement to deliver");
+    f.confirm(standby);
+    f.keepalive_peer(standby);
+    let applied = f.wait_stats(|s| s["total_links"] == 1);
+    assert_eq!(applied["links"][0]["link_id"], "standby");
+}
+
+#[test]
+fn losing_the_old_adapter_does_not_discard_a_join_in_flight() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (_, group) = f.register_group();
+    f.write_map(REPLACEMENT, 2, &["replacement"]);
+    f.hup();
+    let staged = f.replacement_reg2(&group, NEW_IP);
+    f.unplug_ipv4_loopback();
+    // The failing DATA send is how the sender learns the adapter is gone.
+    f.send_data(870);
+    f.wait_log("egress fault interface_gone");
+    f.wait_stats(|s| s["active_links"] == 0);
+
+    f.confirm(staged);
+    f.keepalive_peer(staged);
+    let applied = f.wait_stats(|s| s["active_links"] == 1);
+    assert_eq!(applied["links"][0]["link_id"], "replacement");
+    // The socket that asked is the one that carries: no rebuild, no second join.
+    f.data(871, staged);
+}
+
+#[test]
+fn replacements_that_lose_the_handoff_race_are_joined_after_commit() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    f.register_group();
+    f.write_map("127.0.0.2\n127.0.0.3\n", 2, &["first", "second"]);
+    f.hup();
+    let reg2_from = |ip: Option<Ipv4Addr>| {
+        f.recv_from(Duration::from_secs(2), move |packet, from| {
+            packet.starts_with(&SRTLA_TYPE_REG2.to_be_bytes())
+                && ip.map_or(from.ip() != Ipv4Addr::LOCALHOST, |ip| from.ip() == ip)
+        })
+        .1
+    };
+    let winner = reg2_from(None);
+    let loser_ip = if winner.ip() == NEW_IP {
+        STANDBY_IP
+    } else {
+        NEW_IP
+    };
+    let loser = reg2_from(Some(loser_ip));
+
+    f.confirm(winner);
+    // The same socket asks again: no rebuild and no wait for a link timeout.
+    assert_eq!(reg2_from(Some(loser_ip)), loser);
+    f.confirm(loser);
+    f.wait_stats(|s| s["active_links"] == 2);
 }
 
 #[test]

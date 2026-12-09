@@ -121,6 +121,7 @@ impl Fixture {
             .env("RELOAD_FIXTURE_RELEASE", root.join("release"))
             .env("RELOAD_FIXTURE_IPV4_ONLY", root.join("v4-only"))
             .env("RELOAD_FIXTURE_MOVE", root.join("move"))
+            .env("RELOAD_FIXTURE_UNPLUG", root.join("unplug"))
             .env("RELOAD_FIXTURE_FAIL_IPV6_REG2", root.join("fail-v6-reg2"))
             .env(
                 "RELOAD_FIXTURE_PENDING_IPV6_REG2",
@@ -207,6 +208,16 @@ impl Fixture {
                 .then_some(())
         });
         self.receiver = next;
+    }
+
+    /// Every later send from 127.0.0.1 reports its adapter as gone.
+    pub fn unplug_ipv4_loopback(&self) {
+        fs::write(self.path("unplug"), []).unwrap();
+    }
+
+    /// One reply from the receiver, whatever peer the automatic echo follows.
+    pub fn send_to_peer(&self, packet: &[u8], peer: SocketAddr) {
+        self.receiver.send_to(packet, peer).unwrap();
     }
 
     pub fn alternate_receiver(&self) -> UdpSocket {
