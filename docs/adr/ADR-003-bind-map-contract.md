@@ -424,7 +424,8 @@ retries after a failed, expired, or unanswered send.
 If a coherent reload would remove any usable registered uplink, the sender
 keeps the incumbent pool forwarding until a wanted staged socket registers on
 the current group, a wanted survivor receives the echo of a keepalive it sent
-after the reload, or no dropped uplink is usable any more. Registration alone is
+after the reload, or no dropped uplink is usable any more and no socket is
+still staged. Registration alone is
 not enough: inbound traffic keeps a link registered after its send path has
 died, and a reply to an earlier packet says nothing about that. A survivor that
 is still joining may finish within the deadline; a healthy one answers within

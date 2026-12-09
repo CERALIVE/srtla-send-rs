@@ -152,7 +152,7 @@ fn only_a_reply_to_a_keepalive_sent_after_the_reload_drops_a_link() {
         f.hup();
         f.wait_log("waiting for a replacement to deliver");
         // Its path may have died after this one left.
-        f.echo_keepalive(&earlier, standby);
+        f.send_to_peer(&earlier, standby);
         assert_eq!(f.wait_next_stats(|_| true)["total_links"], 2);
         if answers_after {
             f.keepalive_peer(standby);
@@ -179,6 +179,27 @@ fn a_kept_link_that_is_still_joining_is_waited_for() {
     f.keepalive_peer(standby);
     let applied = f.wait_stats(|s| s["total_links"] == 1);
     assert_eq!(applied["links"][0]["link_id"], "standby");
+}
+
+#[test]
+fn losing_the_old_adapter_does_not_discard_a_join_in_flight() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (_, group) = f.register_group();
+    f.write_map(REPLACEMENT, 2, &["replacement"]);
+    f.hup();
+    let staged = f.replacement_reg2(&group, NEW_IP);
+    f.unplug_ipv4_loopback();
+    // The failing DATA send is how the sender learns the adapter is gone.
+    f.send_data(870);
+    f.wait_log("egress fault interface_gone");
+    f.wait_stats(|s| s["active_links"] == 0);
+
+    f.confirm(staged);
+    f.keepalive_peer(staged);
+    let applied = f.wait_stats(|s| s["active_links"] == 1);
+    assert_eq!(applied["links"][0]["link_id"], "replacement");
+    // The socket that asked is the one that carries: no rebuild, no second join.
+    f.data(871, staged);
 }
 
 #[test]

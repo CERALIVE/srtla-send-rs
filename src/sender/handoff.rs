@@ -173,7 +173,8 @@ impl Handoff {
     }
 
     /// The switch is safe without a staged join: a kept link has carried a
-    /// keepalive sent after it was asked for, or nothing it drops still works.
+    /// keepalive sent after it was asked for, or nothing it drops still works
+    /// and no socket is joining.
     /// An older reply says nothing about a path that has since died.
     pub(super) fn ready_without_join(
         &self,
@@ -187,7 +188,10 @@ impl Handoff {
                 && self.plan.keeps(c.conn_id)
                 && has_live_registration(c, live.1, now)
         });
-        (delivered || !self.plan.needs_handoff(live.0, live.1))
+        // Never apply early over a join in flight: its reply would be discarded.
+        let nothing_to_protect =
+            self.staged.iter().all(Option::is_none) && !self.plan.needs_handoff(live.0, live.1);
+        (delivered || nothing_to_protect)
             && order == self.order
             && Instant::now() < self.deadline
             && self.same_bond(live, epoch, reg)

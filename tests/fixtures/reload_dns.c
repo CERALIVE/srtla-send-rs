@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,12 +26,36 @@ int clock_gettime(clockid_t clock, struct timespec *time)
     return next(clock, time);
 }
 
+/* DATA leaves through sendmmsg and control through sendto; fail both alike. */
+static int unplugged(int fd)
+{
+    const char *gate = getenv("RELOAD_FIXTURE_UNPLUG");
+    struct sockaddr_in source;
+    socklen_t source_len = sizeof(source);
+    if (!gate || access(gate, F_OK) != 0 ||
+        getsockname(fd, (struct sockaddr *)&source, &source_len) != 0 ||
+        source.sin_family != AF_INET || source.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+        return 0;
+    errno = ENODEV;
+    return 1;
+}
+
+int sendmmsg(int fd, struct mmsghdr *messages, unsigned int count, int flags)
+{
+    int (*next)(int, struct mmsghdr *, unsigned int, int) = dlsym(RTLD_NEXT, "sendmmsg");
+    if (unplugged(fd))
+        return -1;
+    return next(fd, messages, count, flags);
+}
+
 ssize_t sendto(int fd, const void *buf, size_t len, int flags,
                const struct sockaddr *addr, socklen_t addrlen)
 {
     const char *fault = getenv("RELOAD_FIXTURE_FAIL_IPV6_REG2");
     const unsigned char *pkt = buf;
     int reg2 = addr && len == 258 && pkt[0] == 0x92 && pkt[1] == 0x01;
+    if (unplugged(fd))
+        return -1;
     if (reg2 && addrlen >= sizeof(struct sockaddr_in6) && addr->sa_family == AF_INET6) {
         if (fault && unlink(fault) == 0) {
             fputs("fixture rejected one IPv6 REG2 send\n", stderr);
