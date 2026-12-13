@@ -8,7 +8,7 @@ use tokio::sync::Semaphore;
 
 use super::connections::ReloadPlan;
 use super::uplink::ConnIoMap;
-use crate::net::{DnsResolver, ResolvedAddrs, UplinkSpec};
+use crate::net::{DnsResolver, Receiver, ResolvedAddrs, UplinkSpec};
 
 struct BondPin {
     remotes: ResolvedAddrs,
@@ -69,14 +69,18 @@ impl ReloadDns {
         links: SmallVec<UplinkSpec, 4>,
         remotes: ResolvedAddrs,
         rehomes: u64,
-        target: (&str, u16),
+        receiver: &Receiver,
         retry_on_move: bool,
     ) {
         let pin = BondPin { remotes, rehomes };
-        let (host, port) = (target.0.to_owned(), target.1);
+        let lookup = receiver.lookup_host().map(str::to_owned);
+        let (port, pinned) = (receiver.port(), receiver.pinned());
         let slot = Arc::clone(&self.slot);
         self.latest = Some(Box::pin(async move {
-            let answer = DnsResolver::resolve_reload(host, port, slot).await;
+            let answer = match lookup {
+                Some(host) => DnsResolver::resolve_reload(host, port, slot).await,
+                None => Some(pinned),
+            };
             ResolvedReload {
                 links,
                 pin,
@@ -167,7 +171,7 @@ mod tests {
             v4.weight = 3;
             let links = smallvec::smallvec![v4, extra, v6];
             let plan = ReloadPlan::inspect(&connections, &conn_io, &links);
-            dns.start(links, plan.pinned, 0, ("::1", port), true);
+            dns.start(links, plan.pinned, 0, &Receiver::host("::1", port), true);
             tokio::select! {
                 biased;
                 _ = dns.next() => panic!("lookup completed before its gate opened"),
@@ -192,7 +196,13 @@ mod tests {
                 (ReloadAction::Replan, BondChange::Remote | BondChange::Rehome) => {
                     let retry_endpoint = UdpSocket::bind("[::1]:0").await.unwrap();
                     let retry_port = retry_endpoint.local_addr().unwrap().port();
-                    dns.start(links, plan.pinned, epoch, ("::1", retry_port), false);
+                    dns.start(
+                        links,
+                        plan.pinned,
+                        epoch,
+                        &Receiver::host("::1", retry_port),
+                        false,
+                    );
                     let retry = tokio::time::timeout(Duration::from_secs(2), dns.next())
                         .await
                         .unwrap();
@@ -209,7 +219,8 @@ mod tests {
                 }
                 _ => panic!("obsolete DNS must not dial, intent must survive"),
             };
-            let staged = stage_best_effort(stage_reload(&plan, fresh, (pinned.0, port, &binder)));
+            let target = Receiver::host(pinned.0, port);
+            let staged = stage_best_effort(stage_reload(&plan, fresh, (&target, &binder)));
             apply_reload(
                 ReloadPool {
                     connections: &mut connections,

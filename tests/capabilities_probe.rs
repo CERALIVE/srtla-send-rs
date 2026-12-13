@@ -75,14 +75,65 @@ fn probe_carries_the_frozen_document_shape() {
         keys,
         [
             "bind_map",
+            "bind_map_schema_version",
             "conn_timeout_ms",
             "control_socket_jsonrpc",
             "dry_run",
             "modes",
+            "receiver_endpoint_pair",
+            "receiver_endpoint_pair_version",
             "stats_file",
         ]
     );
     assert_eq!(caps["modes"], serde_json::json!(["classic", "enhanced"]));
+}
+
+/// A Rust caller written against the earlier struct still compiles: it builds
+/// it field by field and matches it exhaustively, and the serialized form still
+/// carries the pair keys.
+#[test]
+fn a_caller_of_the_earlier_struct_still_builds_and_matches_it() {
+    use srtla_send::capabilities::{Capabilities, CapabilityDocument};
+
+    let capabilities = Capabilities {
+        bind_map: false,
+        stats_file: true,
+        dry_run: true,
+        control_socket_jsonrpc: false,
+        conn_timeout_ms: true,
+        modes: ["classic", "enhanced"],
+    };
+    let Capabilities {
+        bind_map,
+        stats_file,
+        dry_run,
+        control_socket_jsonrpc,
+        conn_timeout_ms,
+        modes,
+    } = capabilities.clone();
+    assert!(!bind_map && stats_file && dry_run && !control_socket_jsonrpc && conn_timeout_ms);
+    assert_eq!(modes, ["classic", "enhanced"]);
+
+    let document = CapabilityDocument {
+        schema_version: 1,
+        binary: "srtla_send",
+        version: "0.0.0",
+        capabilities,
+    };
+    let caps = &serde_json::to_value(&document).unwrap()["capabilities"];
+    assert_eq!(caps["bind_map"], false);
+    assert_eq!(caps["bind_map_schema_version"], 1);
+    assert_eq!(caps["receiver_endpoint_pair"], true);
+    assert_eq!(caps["receiver_endpoint_pair_version"], 1);
+}
+
+/// The keys a supervisor checks before it passes `--receiver-ipv6` (ADR-005).
+#[test]
+fn probe_advertises_the_receiver_endpoint_pair() {
+    let caps = &probe_document()["capabilities"];
+    assert_eq!(caps["bind_map_schema_version"], 1);
+    assert_eq!(caps["receiver_endpoint_pair"], true);
+    assert_eq!(caps["receiver_endpoint_pair_version"], 1);
 }
 
 #[cfg(target_os = "linux")]

@@ -22,7 +22,8 @@
 //! The capability key set is **frozen**: entries are added deliberately (a
 //! consumer ignores unknown keys, so growth is safe), never speculatively.
 
-use serde::Serialize;
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
 
 /// Version of the **capability document** itself, independent of the telemetry
 /// schema's version or of any sidecar's.
@@ -39,7 +40,12 @@ const MODES: [&str; 2] = ["classic", "enhanced"];
 ///
 /// - `bind_map` — egress pinning is `SO_BINDTODEVICE`, which is Linux-only.
 /// - `control_socket_jsonrpc` — the control socket is a Unix domain socket.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+///
+/// The serialized form adds `bind_map_schema_version`, `receiver_endpoint_pair`
+/// and `receiver_endpoint_pair_version` (ADR-005). They hold for every build,
+/// so they are not fields: a caller that builds or matches this struct keeps
+/// compiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
     /// Whether `--bind-map` can actually steer egress on this platform.
     pub bind_map: bool,
@@ -54,6 +60,28 @@ pub struct Capabilities {
     pub conn_timeout_ms: bool,
     /// Accepted `--mode` / `set_mode` values.
     pub modes: [&'static str; 2],
+}
+
+impl Serialize for Capabilities {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut document = serializer.serialize_struct("Capabilities", 9)?;
+        document.serialize_field("bind_map", &self.bind_map)?;
+        document.serialize_field(
+            "bind_map_schema_version",
+            &crate::bind_map::BIND_MAP_SCHEMA_VERSION,
+        )?;
+        document.serialize_field("receiver_endpoint_pair", &true)?;
+        document.serialize_field(
+            "receiver_endpoint_pair_version",
+            &crate::net::RECEIVER_ENDPOINT_PAIR_VERSION,
+        )?;
+        document.serialize_field("stats_file", &self.stats_file)?;
+        document.serialize_field("dry_run", &self.dry_run)?;
+        document.serialize_field("control_socket_jsonrpc", &self.control_socket_jsonrpc)?;
+        document.serialize_field("conn_timeout_ms", &self.conn_timeout_ms)?;
+        document.serialize_field("modes", &self.modes)?;
+        document.end()
+    }
 }
 
 /// The full document written to stdout by `--capabilities-json`.
@@ -129,10 +157,13 @@ mod tests {
             keys,
             [
                 "bind_map",
+                "bind_map_schema_version",
                 "conn_timeout_ms",
                 "control_socket_jsonrpc",
                 "dry_run",
                 "modes",
+                "receiver_endpoint_pair",
+                "receiver_endpoint_pair_version",
                 "stats_file",
             ],
             "capability key set is frozen; add nothing speculative"

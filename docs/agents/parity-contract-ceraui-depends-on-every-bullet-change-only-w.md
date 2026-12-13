@@ -5,6 +5,17 @@
 - **Binary name** is exactly `srtla_send`, installed at `/usr/bin/srtla_send`.
 - **CLI positional order:** `srtla_send <SRT_LISTEN_PORT> <SRTLA_HOST> <SRTLA_PORT>
   <BIND_IPS_FILE> [OPTIONS]`. CeraUI's `buildSrtlaSendArgs` emits them in that order.
+- **`--receiver-ipv6 <IPV6>` (ADR-005) pins a receiver pair for the process.**
+  `SRTLA_HOST` must then be an IPv4 literal; the flag takes one native IPv6 literal (no
+  brackets, zone, port or IPv4-mapped form) on the shared nonzero `SRTLA_PORT`. Any
+  other value, or port 0, exits `1` before any bind, control socket or stats file. A
+  start whose listed uplinks all fail to open exits with status `69` (`EX_UNAVAILABLE`,
+  provisional until the owner names a carrier; ADR-005); an empty list still waits for
+  `SIGHUP`. Each uplink dials its own family's literal; startup,
+  reload, reconnect, re-home and `--dry-run` never look the receiver up, and `SIGHUP`
+  never changes the pair. Once running, recovery is unchanged: an all-down bond logs
+  and keeps retrying the same pair. Without the flag nothing changes.
+  `tests/receiver_pair_cli.rs`, `tests/receiver_pair.rs`.
 - **`--verbose`** turns on debug-level logging. **`--dry-run`** parses the IP list,
   resolves the receiver, prints both, and exits `0` without binding a socket; a
   missing, unreadable, empty, or all-invalid IP list (or, with `--bind-map`, an unusable
@@ -23,8 +34,10 @@
   `docs/CONTROL_PROTOCOL.md`, `docs/adr/ADR-004-control-dialect.md`.
 - **`--capabilities-json` is the pre-spawn probe.** One line of JSON on stdout, exit
   `0`, before logging is initialized, no socket bound, no file written. Frozen key set:
-  `bind_map`, `stats_file`, `dry_run`, `control_socket_jsonrpc`, `conn_timeout_ms`,
-  `modes`. The runtime `get_capabilities` returns the **same document plus `methods`**,
+  `bind_map`, `bind_map_schema_version` (1), `receiver_endpoint_pair` (true),
+  `receiver_endpoint_pair_version` (1), `stats_file`, `dry_run`, `control_socket_jsonrpc`,
+  `conn_timeout_ms`, `modes`. Pass `--receiver-ipv6` only when the probe reports pair
+  version 1 (ADR-005). The runtime `get_capabilities` returns the **same document plus `methods`**,
   pinned by `get_capabilities_matches_the_pre_spawn_probe_document`. The load-bearing
   half is the caller's: any non-zero exit, unparseable output, or timeout means NO
   SUPPORT, so fall back to the legacy spawn. Never match on the code or the message.
@@ -106,7 +119,9 @@
   `ENODEV` send does the same from the data path. When the name resolves again the
   link rebinds without waiting for a reload (decided 2026-11-30: the old socket still
   names the departed interface and carried nothing). Per-interface
-  default-route presence is observed read-only from `/proc/net/route` and reported on
+  default-route presence is observed read-only in the link's own family
+  (`/proc/net/route`, or `/proc/net/ipv6_route` for an IPv6 source, where a reject
+  default counts as none) and reported on
   its own axis (a lost route is a `WARN`, a regained one an `INFO`; `Unknown` crossings
   are silent). No policy routing is ever installed. `src/net/egress.rs`,
   `src/net/route.rs`, `src/sender/egress_tick.rs`.

@@ -9,7 +9,11 @@
 // `lib.rs`), so there is nothing for this shell to consume; the Loom lane never
 // runs the binary, it only has to link one.
 #[cfg(not(loom))]
+use std::io::Write as _;
+#[cfg(not(loom))]
 use std::net::{IpAddr, SocketAddr};
+#[cfg(not(loom))]
+use std::process::ExitCode;
 #[cfg(not(loom))]
 use std::str::FromStr;
 
@@ -81,6 +85,14 @@ struct Cli {
     /// optional: omit it and the sender behaves exactly as it always has.
     #[arg(long = "bind-map")]
     bind_map: Option<String>,
+
+    /// Pin the bond to this IPv6 receiver address as well as SRTLA_HOST, which
+    /// must then be an IPv4 address (ADR-005). Both share SRTLA_PORT and must
+    /// reach the same receiver. Each uplink dials the address in its own
+    /// family, and the receiver is never looked up: not at startup, on reload,
+    /// on reconnect or for re-home. Fixed for the process; SIGHUP keeps it.
+    #[arg(long = "receiver-ipv6", value_name = "IPV6")]
+    receiver_ipv6: Option<String>,
 
     /// Unix domain socket path for remote toggle control (e.g.,
     /// /tmp/srtla.sock)
@@ -250,14 +262,24 @@ const BLOCKING_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_s
 // cross-thread wake per received packet and no parallelism. On loopback that
 // hop cost close to half the process CPU.
 #[cfg(not(loom))]
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("build the tokio runtime")?;
     let outcome = runtime.block_on(run());
     runtime.shutdown_timeout(BLOCKING_SHUTDOWN_GRACE);
-    outcome
+    // Only the pair's start failure has a status of its own (ADR-005); every
+    // other error keeps the usual `Error: ...` report and exit 1. Like that
+    // report, this one is best effort: a stderr that refuses the write must
+    // not turn the status into a panic.
+    if let Err(error) = &outcome
+        && let Some(status) = sender::exit_status(error)
+    {
+        let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+        return Ok(ExitCode::from(status));
+    }
+    outcome.map(|()| ExitCode::SUCCESS)
 }
 
 #[cfg(not(loom))]
@@ -284,6 +306,10 @@ async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_target(false)
+        // A pair's exit status must not depend on the log being written
+        // (ADR-005). By default a failed write is reported on stderr, and a
+        // second failure there panics; with the flag it is dropped instead.
+        .log_internal_errors(args.receiver_ipv6.is_none())
         .init();
     if args.print_version {
         println!("{}", version::version_line());
@@ -300,12 +326,17 @@ async fn run() -> Result<()> {
     let receiver_host = args.receiver_host.as_deref().expect("required");
     let receiver_port = args.receiver_port.expect("required");
     let ips_file = args.ips_file.as_deref().expect("required");
+    // Refused here, before anything is bound, spawned or written.
+    let receiver = match args.receiver_ipv6.as_deref() {
+        Some(ipv6) => net::Receiver::pair(receiver_host, ipv6, receiver_port)?,
+        None => net::Receiver::host(receiver_host, receiver_port),
+    };
 
     // `--dry-run` validates the configuration and exits before any socket is
-    // bound: the local SRT listener is bound inside `run_sender_with_config`,
+    // bound: the local SRT listener is bound inside `run_sender_with_receiver`,
     // which this path never reaches.
     if args.dry_run {
-        let report = dry_run_resolve(ips_file, receiver_host, receiver_port).await?;
+        let report = dry_run_resolve(ips_file, &receiver).await?;
         // A degraded map is an ERROR here, not a fallback: the operator asked
         // whether the configuration is valid, so answering "it will limp" with
         // exit 0 would defeat the flag.
@@ -318,10 +349,14 @@ async fn run() -> Result<()> {
             ),
         };
         println!("dry-run: configuration valid; no sockets bound");
-        println!(
-            "receiver {receiver_host}:{receiver_port} resolves to {} address(es):",
-            report.receiver_addrs.len()
-        );
+        if receiver.lookup_host().is_some() {
+            println!(
+                "receiver {receiver} resolves to {} address(es):",
+                report.receiver_addrs.len()
+            );
+        } else {
+            println!("receiver pair is pinned and never looked up:");
+        }
         for addr in &report.receiver_addrs {
             println!("  {addr}");
         }
@@ -423,11 +458,10 @@ async fn run() -> Result<()> {
         on_shutdown.register(move || telemetry_file::remove(&path));
     }
 
-    let outcome = sender::run_sender_with_config(
+    let outcome = sender::run_sender_with_receiver(
         local_srt_port,
         args.listen_addr,
-        receiver_host,
-        receiver_port,
+        receiver,
         ips_file,
         args.bind_map.as_deref(),
         config,
@@ -480,7 +514,7 @@ fn spawn_telemetry_sink(
 }
 
 /// Resolved `--dry-run` inputs: the parsed source IPs and the receiver
-/// addresses the host resolved to.
+/// addresses the host resolved to, or the pinned pair.
 #[cfg(not(loom))]
 struct DryRunReport {
     source_ips: Vec<IpAddr>,
@@ -490,15 +524,12 @@ struct DryRunReport {
 /// Validate the run configuration without binding any sockets.
 ///
 /// Reads and parses `ips_file` through the sender's own startup parser
-/// ([`sender::read_ip_list`]), then resolves `receiver_host:receiver_port`.
-/// Returns a specific error when the IP list is unusable (missing/unreadable,
-/// empty, or zero valid IPs) or the receiver cannot be resolved.
+/// ([`sender::read_ip_list`]), then resolves the receiver unless it is a
+/// pinned pair. Returns a specific error when the IP list is unusable
+/// (missing/unreadable, empty, or zero valid IPs) or the receiver cannot be
+/// resolved.
 #[cfg(not(loom))]
-async fn dry_run_resolve(
-    ips_file: &str,
-    receiver_host: &str,
-    receiver_port: u16,
-) -> Result<DryRunReport> {
+async fn dry_run_resolve(ips_file: &str, receiver: &net::Receiver) -> Result<DryRunReport> {
     let source_ips = match sender::read_ip_list(ips_file).await {
         Ok(ips) if !ips.is_empty() => ips.to_vec(),
         // The file was read but yielded no usable IPs. Re-read only to tell
@@ -513,17 +544,19 @@ async fn dry_run_resolve(
         }
     };
 
-    let receiver_addrs: Vec<SocketAddr> = tokio::net::lookup_host((receiver_host, receiver_port))
+    let Some(receiver_host) = receiver.lookup_host() else {
+        return Ok(DryRunReport {
+            source_ips,
+            receiver_addrs: receiver.pinned().to_vec(),
+        });
+    };
+    let receiver_addrs: Vec<SocketAddr> = tokio::net::lookup_host((receiver_host, receiver.port()))
         .await
-        .with_context(|| {
-            format!("failed to resolve receiver address {receiver_host}:{receiver_port}")
-        })?
+        .with_context(|| format!("failed to resolve receiver address {receiver}"))?
         .collect();
 
     if receiver_addrs.is_empty() {
-        return Err(anyhow!(
-            "receiver host {receiver_host}:{receiver_port} resolved to no addresses"
-        ));
+        return Err(anyhow!("receiver host {receiver} resolved to no addresses"));
     }
 
     Ok(DryRunReport {

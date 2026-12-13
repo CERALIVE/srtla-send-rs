@@ -72,6 +72,12 @@ impl Fixture {
     }
 
     pub fn spawn(mapped: bool, ips: &str, initial_ids: &[&str]) -> Self {
+        Self::launch(mapped, ips, initial_ids, None)
+    }
+
+    /// `pair` pins the `--receiver-ipv6` pair with that liveness timeout (ms)
+    /// in place of the resolver-backed hostname.
+    fn launch(mapped: bool, ips: &str, initial_ids: &[&str], pair: Option<&str>) -> Self {
         let scratch = tempfile::Builder::new()
             .prefix("reload-")
             .tempdir()
@@ -102,14 +108,19 @@ impl Fixture {
         // One log fd for stdout and stderr: preserve owner/fixture ordering.
         let log = fs::File::create(root.join("log")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_srtla_send"));
+        let host = if pair.is_some() {
+            "127.0.0.1"
+        } else {
+            "reload-fixture.invalid"
+        };
         command
-            .args(["0", "reload-fixture.invalid", &port.to_string()])
+            .args(["0", host, &port.to_string()])
             .arg(root.join("ips"))
             .args([
                 "--listen-addr",
                 "127.0.0.1",
                 "--conn-timeout-ms",
-                "15000",
+                pair.unwrap_or("15000"),
                 "--stats-file-interval",
                 "100",
                 "--stats-file",
@@ -137,6 +148,9 @@ impl Fixture {
             .stderr(log);
         if mapped {
             command.arg("--bind-map").arg(root.join("map"));
+        }
+        if pair.is_some() {
+            command.args(["--receiver-ipv6", "::1"]);
         }
         let mut fixture = Self {
             child: command.spawn().unwrap(),
@@ -249,13 +263,8 @@ impl Fixture {
         self.recv(BOUND, |p| p.starts_with(&SRTLA_TYPE_REG1.to_be_bytes()))
     }
 
-    pub fn reply_reg2(&self, (mut packet, peer): (Vec<u8>, SocketAddr)) -> Vec<u8> {
-        assert_eq!(packet.len(), 2 + SRTLA_ID_LEN);
-        packet[0..2].copy_from_slice(&SRTLA_TYPE_REG2.to_be_bytes());
-        // Change every byte of the receiver half, deterministically.
-        for byte in &mut packet[2 + SRTLA_ID_LEN / 2..] {
-            *byte = !*byte;
-        }
+    pub fn reply_reg2(&self, (packet, peer): (Vec<u8>, SocketAddr)) -> Vec<u8> {
+        let packet = reg2_reply(packet);
         self.receiver.send_to(&packet, peer).unwrap();
         packet
     }
@@ -508,6 +517,75 @@ impl Fixture {
             }
         }
     }
+}
+
+/// The `--receiver-ipv6` pair (ADR-005), driven by `tests/receiver_pair.rs`.
+#[allow(dead_code)]
+impl Fixture {
+    /// The sender pinned to both receivers by literal: 127.0.0.1 positionally
+    /// and `--receiver-ipv6 ::1`, on the one shared port. No hostname exists.
+    pub fn pair(ips: &str, initial_ids: &[&str], conn_timeout_ms: &str) -> Self {
+        Self::launch(
+            !initial_ids.is_empty(),
+            ips,
+            initial_ids,
+            Some(conn_timeout_ms),
+        )
+    }
+
+    pub fn port(&self) -> u16 {
+        self.receiver.local_addr().unwrap().port()
+    }
+
+    /// The next matching datagram on the IPv6 receiver; others are dropped.
+    /// The registered IPv4 peer keeps being answered meanwhile.
+    pub fn recv_ipv6(&self, matches: impl Fn(&[u8], SocketAddr) -> bool) -> (Vec<u8>, SocketAddr) {
+        self.ipv6
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let mut wire = [0; 2048];
+        self.wait("matching IPv6 datagram", || {
+            match self.ipv6.recv_from(&mut wire) {
+                Ok((n, from)) => matches(&wire[..n], from).then(|| (wire[..n].to_vec(), from)),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+                Err(error) => panic!("receiving on IPv6: {error}"),
+            }
+        })
+    }
+
+    pub fn send_ipv6(&self, packet: &[u8], peer: SocketAddr) {
+        self.ipv6.send_to(packet, peer).unwrap();
+    }
+
+    pub fn set_mode(&self, mode: &str) {
+        let mut socket = UnixStream::connect(self.path("rpc")).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let request = json!({"jsonrpc":"2.0","id":4,"method":"set_mode","params":{"mode":mode}});
+        socket.write_all(format!("{request}\n").as_bytes()).unwrap();
+        let reply = read_json(&mut BufReader::new(socket));
+        assert!(reply["error"].is_null(), "set_mode refused: {reply}");
+    }
+
+    pub fn exit_status(&mut self) -> std::process::ExitStatus {
+        eventually("sender exit", || self.child.try_wait().unwrap())
+    }
+
+    pub fn running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+}
+
+/// The receiver's REG2 answer to `reg1`: every byte of the receiver half
+/// changed, deterministically.
+pub fn reg2_reply(mut reg1: Vec<u8>) -> Vec<u8> {
+    assert_eq!(reg1.len(), 2 + SRTLA_ID_LEN);
+    reg1[0..2].copy_from_slice(&SRTLA_TYPE_REG2.to_be_bytes());
+    for byte in &mut reg1[2 + SRTLA_ID_LEN / 2..] {
+        *byte = !*byte;
+    }
+    reg1
 }
 
 impl Drop for Fixture {

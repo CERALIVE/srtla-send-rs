@@ -127,7 +127,7 @@ srtla_send [OPTIONS] SRT_LISTEN_PORT SRTLA_HOST SRTLA_PORT BIND_IPS_FILE
 ### Required Arguments
 
 - `SRT_LISTEN_PORT`: UDP port on which to receive SRT packets locally (`0` asks the OS for a free port)
-- `SRTLA_HOST`: hostname or IP of the SRTLA receiver (e.g., srtla_rec)
+- `SRTLA_HOST`: hostname or IP of the SRTLA receiver (e.g., srtla_rec); an IPv4 address with `--receiver-ipv6`
 - `SRTLA_PORT`: UDP port of the SRTLA receiver
 - `BIND_IPS_FILE`: path to a file with newline-separated local source IPs (uplinks). Each line is `<ip>[ <weight>]`: the optional
   weight (integer 1..10, default 1) is a link priority in the style of Moblin's
@@ -153,7 +153,7 @@ srtla_send [OPTIONS] SRT_LISTEN_PORT SRTLA_HOST SRTLA_PORT BIND_IPS_FILE
 - `--metrics-bind <ADDR:PORT>`: Expose a Prometheus scrape endpoint at `/metrics`
 - `-v, --version`: Print version and exit (see [Version output](#version-output))
 
-The CERALIVE fork adds `--verbose`, `--dry-run`, `--stats-file`, `--stats-file-interval`, `--bind-map`, and `--capabilities-json`. They are documented in [The CERALIVE layer](#the-ceralive-layer).
+The CERALIVE fork adds `--verbose`, `--dry-run`, `--stats-file`, `--stats-file-interval`, `--bind-map`, `--receiver-ipv6`, and `--capabilities-json`. They are documented in [The CERALIVE layer](#the-ceralive-layer).
 
 ### Version output
 
@@ -188,10 +188,11 @@ The fork is based on upstream `df0b3938791ff24eced4aed8b29e3d49d0efb639` (v4.0.1
 ### Flags added by the fork
 
 - `--verbose`: enable debug-level logging (equivalent to `RUST_LOG=debug` for the sender's own spans).
-- `--dry-run`: parse `BIND_IPS_FILE`, resolve `SRTLA_HOST`, print both, and exit `0` **without binding any socket**. A missing, unreadable, empty, or all-invalid IP list exits non-zero with a specific error. With `--bind-map`, an unusable sidecar is also an error here rather than a fallback.
+- `--dry-run`: parse `BIND_IPS_FILE`, resolve `SRTLA_HOST` (or, with `--receiver-ipv6`, list the pinned pair without a lookup), print both, and exit `0` **without binding any socket**. A missing, unreadable, empty, or all-invalid IP list exits non-zero with a specific error. With `--bind-map`, an unusable sidecar is also an error here rather than a fallback.
 - `--stats-file <PATH>`: publish the telemetry snapshot described below to this path. Opt-in: omit the flag and no file is ever written.
 - `--stats-file-interval <MS>`: publish cadence for `--stats-file` (default `1000`).
 - `--bind-map <PATH>`: an optional sidecar that adds interface binding and stable link identity to `BIND_IPS_FILE`, described below.
+- `--receiver-ipv6 <IPV6>`: pin the bond to two receiver addresses for the whole process: `SRTLA_HOST`, which must then be an IPv4 address, and this native IPv6 address, both on `SRTLA_PORT` and both reaching the same receiver. Each uplink sends to the address in its own family, so one bond can carry IPv4 and IPv6 uplinks together, and the receiver is never looked up: not at startup, on reload, on reconnect, or for re-home. A hostname, bracketed or scoped IPv6, IPv4-mapped IPv6, or port `0` exits `1` before anything is bound. A start whose listed uplinks all fail to open exits with status `69` (`EX_UNAVAILABLE`), the sender's typed carrier for this reason in the row 71 endpoint contract; the owner has not named a carrier, so it may change before release. An empty list still waits for `SIGHUP`. A running bond whose links all stay down keeps retrying the same pair, as without the flag. See [ADR-005](docs/adr/ADR-005-receiver-endpoint-pair.md).
 - `--capabilities-json`: print one line of JSON describing what this build supports and exit `0`, before logging starts and without binding anything.
 
 Two upstream defaults matter to the device integration and are left as upstream ships them: whole-bond re-home and stalled-link deselect are **on** (`--no-rehome`, `--no-stall-deselect` to opt out), and the per-link liveness timeout defaults to 5 s. CeraUI passes `--conn-timeout-ms 15000` on the command line to match the bonding receiver's own timeout; the binary does not bake that value in.
@@ -220,7 +221,7 @@ If the OS cannot create the telemetry writer thread, startup exits non-zero with
 
 `BIND_IPS_FILE` identifies an uplink by source IP alone, which cannot tell two identical USB modems apart when both present the same address. `--bind-map <PATH>` names a separate JSON file that describes the IP list **positionally**: the Nth row describes the Nth accepted IP line and carries `{link_id, ip, iface, id_path?}`, under a header of `{schema_version, generation, ips_file_sha256}`. The IP list itself is byte-unchanged, and without the flag the sender behaves exactly as upstream does.
 
-With a mapping in place, a link's socket is bound to its interface with `SO_BINDTODEVICE` **and** to its source address, so egress leaves the named interface and the wire source is deterministic. `link_id` is the stable identity across reloads, reconnects, and interface changes. The interface is re-resolved by name every housekeeping tick (a replugged modem gets a fresh socket; a vanished one is rebound when it returns, or when a reload names another), and each interface's default route is observed read-only and reported on its own axis in the status log. The sidecar must name the exact IP-list bytes it describes; a mismatch is retried briefly and then fails open in a duplicate-safe way (at startup, one representative of a same-IP collision group is kept and the rest reported excluded; on a reload, the last valid mapped pool is retained). Full contract: [ADR-003](docs/adr/ADR-003-bind-map-contract.md).
+With a mapping in place, a link's socket is bound to its interface with `SO_BINDTODEVICE` **and** to its source address, so egress leaves the named interface and the wire source is deterministic. `link_id` is the stable identity across reloads, reconnects, and interface changes. The interface is re-resolved by name every housekeeping tick (a replugged modem gets a fresh socket; a vanished one is rebound when it returns, or when a reload names another), and each interface's default route, in the link's own address family, is observed read-only and reported on its own axis in the status log. The sidecar must name the exact IP-list bytes it describes; a mismatch is retried briefly and then fails open in a duplicate-safe way (at startup, one representative of a same-IP collision group is kept and the rest reported excluded; on a reload, the last valid mapped pool is retained). Full contract: [ADR-003](docs/adr/ADR-003-bind-map-contract.md).
 
 Each `SIGHUP` reads the pair on its own task, so two reloads can overlap. A read that finishes after a newer one was applied is dropped, and the generation rule is checked against the mapping in force when a read is applied, not the one in force when it started, so an older or conflicting mapping never replaces a newer one ([ADR-003 §4.3](docs/adr/ADR-003-bind-map-contract.md#43-overlapping-reloads)).
 

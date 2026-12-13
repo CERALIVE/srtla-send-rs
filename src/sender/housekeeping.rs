@@ -21,13 +21,16 @@ pub const GLOBAL_TIMEOUT_MS: u64 = 10_000;
 ///
 /// With the ring buffer sequence tracker, we no longer need periodic cleanup
 /// since old entries are naturally overwritten.
+///
+/// `receiver_host` is `None` for a `--receiver-ipv6` pair: nothing to look up
+/// for drift, and no hostname for a re-home to follow.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_housekeeping(
     connections: &mut SmallVec<SrtlaConnection, 4>,
     conn_io: &mut ConnIoMap,
     reg: &mut SrtlaRegistrationManager,
     seq_tracker: &mut SequenceTracker,
-    receiver_host: &str,
+    receiver_host: Option<&str>,
     classic: bool,
     now_ms: u64,
     all_failed_at: &mut Option<u64>,
@@ -203,19 +206,20 @@ pub async fn handle_housekeeping(
             // an attempt; `false` means nothing changed and the existing
             // behaviour below stands.
             let dead_for_ms = current_ms.saturating_sub(*failed_at);
-            if rehome
-                .try_rehome(
-                    connections,
-                    conn_io,
-                    reg,
-                    seq_tracker,
-                    reader_handles,
-                    packet_tx,
-                    receiver_host,
-                    dead_for_ms,
-                    current_ms,
-                )
-                .await
+            if let Some(receiver_host) = receiver_host
+                && rehome
+                    .try_rehome(
+                        connections,
+                        conn_io,
+                        reg,
+                        seq_tracker,
+                        reader_handles,
+                        packet_tx,
+                        receiver_host,
+                        dead_for_ms,
+                        current_ms,
+                    )
+                    .await
             {
                 // The bond now points somewhere new and is re-registering from
                 // REG1. Re-arm the timer so the fresh handshake gets a full
@@ -320,7 +324,7 @@ mod tests {
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             false,
             now_ms(),
             &mut all_failed_at,
@@ -379,7 +383,7 @@ mod tests {
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             false,
             t0,
             &mut all_failed_at,
@@ -397,7 +401,7 @@ mod tests {
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             false,
             t0 + GLOBAL_TIMEOUT_MS - 1000,
             &mut all_failed_at,
@@ -417,7 +421,7 @@ mod tests {
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             false,
             t0 + GLOBAL_TIMEOUT_MS + 1000,
             &mut all_failed_at,
@@ -490,13 +494,22 @@ mod tests {
         }
 
         async fn tick(&mut self, gate: &mut RehomeGate, now: u64) -> Result<()> {
+            self.tick_for(gate, now, Some("rec.example.com")).await
+        }
+
+        async fn tick_for(
+            &mut self,
+            gate: &mut RehomeGate,
+            now: u64,
+            receiver_host: Option<&str>,
+        ) -> Result<()> {
             let (packet_tx, _packet_rx) = create_uplink_channel();
             handle_housekeeping(
                 &mut self.connections,
                 &mut self.conn_io,
                 &mut self.reg,
                 &mut self.seq_tracker,
-                "rec.example.com",
+                receiver_host,
                 false,
                 now,
                 &mut self.all_failed_at,
@@ -649,6 +662,34 @@ mod tests {
         assert_eq!(resolver.calls(), 1, "the rate limit gates the lookup too");
         assert_eq!(gate.rehome_count(), 1);
         assert!(fired.is_err(), "the all-failed error path stands meanwhile");
+    }
+
+    /// A `--receiver-ipv6` pair has no hostname, so even with re-home enabled a
+    /// dead bond never asks the resolver and stays on its literals.
+    #[tokio::test]
+    async fn a_dead_pinned_pair_is_never_looked_up_or_re_homed() {
+        let old = remote(1);
+        let mut fixture = RehomeFixture::new(old).await;
+        let resolver = StubResolver::new(vec![Some(vec![remote(9)])]);
+        let mut gate = RehomeGate::with_resolver(true, resolver.clone());
+
+        let t0 = now_ms();
+        fixture.kill_all_uplinks(t0);
+        fixture
+            .tick_for(&mut gate, t0, None)
+            .await
+            .expect("arming must not error");
+        let fired = fixture
+            .tick_for(&mut gate, t0 + GLOBAL_TIMEOUT_MS + 1_000, None)
+            .await;
+
+        assert_eq!(resolver.calls(), 0);
+        assert_eq!(gate.rehome_count(), 0);
+        assert_eq!(fixture.remotes(), vec![old]);
+        assert!(
+            fired.is_err(),
+            "the pre-existing all-failed error must fire"
+        );
     }
 
     /// `--no-rehome` restores the pre-existing behaviour exactly.
