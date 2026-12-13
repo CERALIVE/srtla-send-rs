@@ -14,6 +14,7 @@ pub mod batch_recv;
 // route invariant it is deliberately distinct from, and the identity/socket-key
 // split the bind-map introduces.
 pub mod egress;
+mod receiver;
 pub mod route;
 mod socket;
 mod spec;
@@ -24,7 +25,11 @@ pub use batch_recv::{BatchUdpSocket, RecvMmsgBuffer, recv_udp_batch};
 pub use egress::{
     EgressFault, EgressLifecycle, EgressPoll, IfaceResolver, LinkState, SystemIfaceResolver,
 };
-pub use route::{RouteHealth, RouteTransition, classify_route_transition, observe_default_route};
+pub use receiver::{RECEIVER_ENDPOINT_PAIR_VERSION, Receiver};
+pub use route::{
+    RouteHealth, RouteTransition, classify_route_transition, observe_default_route,
+    observe_default_route_for,
+};
 // Host-side binder for platforms that steer egress by network handle (Android).
 // Exported for library consumers; the CLI binary does not construct it. Unix
 // only: it binds by raw fd, which Windows does not have.

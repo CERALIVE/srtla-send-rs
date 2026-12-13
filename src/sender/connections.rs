@@ -14,8 +14,9 @@ use super::sequence::SequenceTracker;
 use super::uplink::{ConnIo, ConnIoMap};
 use crate::bind_map::EffectiveLink;
 use crate::net::{
-    BatchUdpSocket, EgressLifecycle, ReceiverResolver, RouteHealth, SocketKey, SystemIfaceResolver,
-    UplinkBinder, UplinkSpec, create_uplink_socket, resolve_remote_all, select_remote_for_source,
+    BatchUdpSocket, EgressLifecycle, Receiver, ReceiverResolver, RouteHealth, SocketKey,
+    SystemIfaceResolver, UplinkBinder, UplinkSpec, create_uplink_socket, resolve_remote_all,
+    select_remote_for_source,
 };
 
 pub struct PendingConnectionChanges {
@@ -81,11 +82,8 @@ pub async fn apply_connection_changes(
     } else {
         None
     };
-    let staged = stage_best_effort(stage_reload(
-        &plan,
-        fresh,
-        (receiver_host, receiver_port, binder),
-    ));
+    let receiver = Receiver::host(receiver_host, receiver_port);
+    let staged = stage_best_effort(stage_reload(&plan, fresh, (&receiver, binder)));
     apply_reload(
         ReloadPool {
             connections,
@@ -194,7 +192,7 @@ pub(super) type StagedUplinks = SmallVec<Option<OpenedUplink>, 4>;
 pub(super) fn stage_reload<'a>(
     plan: &'a ReloadPlan,
     fresh: Option<crate::net::ResolvedAddrs>,
-    target: (&'a str, u16, &'a Arc<dyn UplinkBinder>),
+    target: (&'a Receiver, &'a Arc<dyn UplinkBinder>),
 ) -> impl Iterator<Item = Result<Option<OpenedUplink>>> + 'a {
     let mut answers = plan.pinned.clone();
     if let Some(fresh) = fresh {
@@ -393,8 +391,7 @@ pub async fn create_connections_from_links(
     dial_connections(
         links,
         answers,
-        receiver_host,
-        receiver_port,
+        &Receiver::host(receiver_host, receiver_port),
         binder,
         conn_io,
     )
@@ -403,11 +400,10 @@ pub async fn create_connections_from_links(
 
 /// Each uplink's socket setup is synchronous, so a shutdown signal can only be
 /// seen between uplinks; the loop gives the runtime a turn after each one.
-async fn dial_connections(
+pub(super) async fn dial_connections(
     links: &[UplinkSpec],
     answers: &[SocketAddr],
-    receiver_host: &str,
-    receiver_port: u16,
+    receiver: &Receiver,
     binder: &Arc<dyn UplinkBinder>,
     conn_io: &mut ConnIoMap,
 ) -> SmallVec<SrtlaConnection, 4> {
@@ -415,7 +411,7 @@ async fn dial_connections(
     let ambiguous = ambiguous_mapped_keys(links);
     for spec in links {
         match check_bind_key(spec, &ambiguous)
-            .and_then(|()| open_uplink(spec, answers, (receiver_host, receiver_port, binder)))
+            .and_then(|()| open_uplink(spec, answers, (receiver, binder)))
         {
             Ok(opened) => connections.push(publish_uplink(opened, conn_io)),
             Err(error) => warn!("{error:#}"),
@@ -428,17 +424,17 @@ async fn dial_connections(
 fn open_uplink(
     spec: &UplinkSpec,
     answers: &[SocketAddr],
-    (host, port, binder): (&str, u16, &Arc<dyn UplinkBinder>),
+    (receiver, binder): (&Receiver, &Arc<dyn UplinkBinder>),
 ) -> Result<OpenedUplink> {
     use anyhow::Context as _;
 
     (|| -> Result<_> {
         let remote = select_remote_for_source(answers, spec.ip)?;
-        let (mut conn, io) = connect_uplink(spec, remote, host, port, binder)?;
+        let (mut conn, io) = connect_uplink(spec, remote, receiver, binder)?;
         conn.set_link_weight(spec.weight);
         Ok((conn, io))
     })()
-    .with_context(|| format!("failed to add uplink {} -> {host}:{port}", spec.origin()))
+    .with_context(|| format!("failed to add uplink {} -> {receiver}", spec.origin()))
 }
 
 fn publish_uplink((conn, io): OpenedUplink, conn_io: &mut ConnIoMap) -> SrtlaConnection {
@@ -453,8 +449,7 @@ fn publish_uplink((conn, io): OpenedUplink, conn_io: &mut ConnIoMap) -> SrtlaCon
 fn connect_uplink(
     spec: &UplinkSpec,
     remote: SocketAddr,
-    receiver_host: &str,
-    receiver_port: u16,
+    receiver: &Receiver,
     binder: &Arc<dyn UplinkBinder>,
 ) -> Result<(SrtlaConnection, ConnIo)> {
     use rand::RngCore;
@@ -471,7 +466,7 @@ fn connect_uplink(
     let socket = open_bound_socket(&mut egress, link_binder.as_ref(), spec.ip, remote)?;
 
     let conn_id = rand::rng().next_u64();
-    let label = spec.label(receiver_host, receiver_port);
+    let label = spec.label(&receiver.label_host(remote), receiver.port());
     let conn = SrtlaConnection::new_registering(conn_id, label, spec.ip, now_ms());
     let route_health = observe_route_for(spec);
     let io = ConnIo {
@@ -546,11 +541,12 @@ fn link_binder_for(spec: &UplinkSpec, default: &Arc<dyn UplinkBinder>) -> Arc<dy
     }
 }
 
-/// Read the route invariant for a mapped link. An unmapped link has no
-/// interface to observe, so it stays `Unknown` rather than claiming anything.
+/// Read the route invariant for a mapped link, in its own address family. An
+/// unmapped link has no interface to observe, so it stays `Unknown` rather than
+/// claiming anything.
 fn observe_route_for(spec: &UplinkSpec) -> RouteHealth {
     spec.iface.as_ref().map_or(RouteHealth::Unknown, |iface| {
-        crate::net::observe_default_route(iface.as_str())
+        crate::net::observe_default_route_for(iface.as_str(), spec.ip)
     })
 }
 
@@ -572,16 +568,19 @@ pub fn recover_connection(conn: &mut SrtlaConnection, seq_tracker: &mut Sequence
 /// Re-open this uplink's socket in place (same egress binding and remote) and
 /// reset the connection's protocol state. The pure state reset lives on
 /// [`SrtlaConnection::reset_for_reconnect`]; only the socket work is here. The
-/// caller must respawn the reader from the new `io.socket`.
+/// caller must respawn the reader from the new `io.socket`. `receiver_host` is
+/// `None` for a `--receiver-ipv6` pair, which has no hostname to drift.
 pub async fn reconnect_uplink(
     conn: &mut SrtlaConnection,
     io: &mut ConnIo,
-    receiver_host: &str,
+    receiver_host: Option<&str>,
     seq_tracker: &mut SequenceTracker,
     now: u64,
 ) -> Result<()> {
     rebuild_uplink_socket(conn, io, seq_tracker, now)?;
-    spawn_receiver_dns_drift_check(receiver_host, io.remote, now);
+    if let Some(host) = receiver_host {
+        spawn_receiver_dns_drift_check(host, io.remote, now);
+    }
     Ok(())
 }
 
@@ -1189,7 +1188,8 @@ mod tests {
             link_id: None,
             weight: 1,
         };
-        let (_, io) = connect_uplink(&unmapped, remote, "127.0.0.1", 9000, &binder).unwrap();
+        let receiver = Receiver::host("127.0.0.1", 9000);
+        let (_, io) = connect_uplink(&unmapped, remote, &receiver, &binder).unwrap();
         assert!(io.egress.observation_sample().is_none());
 
         // A binder that never binds the device leaves nothing to read back.
@@ -1215,7 +1215,8 @@ mod tests {
             weight: 1,
         };
         let remote = "127.0.0.1:9000".parse().unwrap();
-        let (mut conn, mut io) = connect_uplink(&spec, remote, "127.0.0.1", 9000, &binder).unwrap();
+        let receiver = Receiver::host("127.0.0.1", 9000);
+        let (mut conn, mut io) = connect_uplink(&spec, remote, &receiver, &binder).unwrap();
         let old_socket = io.socket.clone();
         let queued = io.egress.observation_sample().unwrap();
         let key = io.egress.proc_key().unwrap();
@@ -1350,7 +1351,7 @@ mod tests {
                         &mut readers,
                         &tx,
                         &mut sequences,
-                        "127.0.0.1",
+                        Some("127.0.0.1"),
                         1100,
                     )
                     .await,

@@ -102,6 +102,10 @@ fn help_lists_the_ceraui_control_plane_flags() {
         "help must list --bind-map: {help}"
     );
     assert!(
+        help.contains("--receiver-ipv6"),
+        "help must list --receiver-ipv6: {help}"
+    );
+    assert!(
         help.contains("srtla_send [OPTIONS] SRT_LISTEN_PORT SRTLA_HOST SRTLA_PORT BIND_IPS_FILE"),
         "usage must keep the documented positional shape: {help}"
     );

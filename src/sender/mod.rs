@@ -85,7 +85,7 @@ pub use crate::net::ReceiverResolver;
 // Scripted resolver seam for tests that drive the re-home trigger policy.
 #[cfg(any(test, feature = "test-internals"))]
 pub use crate::net::StubResolver;
-use crate::net::resolve_remote_all;
+use crate::net::{Receiver, resolve_remote_all};
 use crate::stats::SharedStats;
 
 pub const HOUSEKEEPING_INTERVAL_MS: u64 = 1000;
@@ -170,13 +170,75 @@ pub async fn run_sender_with_config(
     critical_window: srtla_core::priority::CriticalWindow,
     subscription_hub: crate::subscriptions::SubscriptionHub,
     binder: std::sync::Arc<dyn crate::net::UplinkBinder>,
+    on_shutdown: ShutdownHooks,
+) -> Result<()> {
+    run_sender_with_receiver(
+        local_srt_port,
+        listen_addr,
+        Receiver::host(receiver_host, receiver_port),
+        ips_file,
+        bind_map,
+        config,
+        shared_stats,
+        critical_window,
+        subscription_hub,
+        binder,
+        on_shutdown,
+    )
+    .await
+}
+
+/// Exit status of a `--receiver-ipv6` start that lists uplinks and opens none:
+/// sysexits `EX_UNAVAILABLE` (ADR-005).
+const PAIR_UNAVAILABLE_EXIT: u8 = 69;
+
+#[derive(Debug)]
+struct PairUnavailable {
+    ipv4: usize,
+    ipv6: usize,
+}
+
+impl std::fmt::Display for PairUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "receiver pair: no uplink could be opened ({} IPv4, {} IPv6 configured)",
+            self.ipv4, self.ipv6
+        )
+    }
+}
+
+impl std::error::Error for PairUnavailable {}
+
+/// The process exit status for an error the sender returned, when it is not
+/// the usual 1. Only a `--receiver-ipv6` start that opened no uplink has one.
+#[must_use]
+pub fn exit_status(error: &anyhow::Error) -> Option<u8> {
+    error
+        .downcast_ref::<PairUnavailable>()
+        .map(|_| PAIR_UNAVAILABLE_EXIT)
+}
+
+/// [`run_sender_with_config`] for any [`Receiver`], including the
+/// `--receiver-ipv6` pair (ADR-005).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sender_with_receiver(
+    local_srt_port: u16,
+    listen_addr: IpAddr,
+    receiver: Receiver,
+    ips_file: &str,
+    bind_map: Option<&str>,
+    config: DynamicConfig,
+    shared_stats: SharedStats,
+    critical_window: srtla_core::priority::CriticalWindow,
+    subscription_hub: crate::subscriptions::SubscriptionHub,
+    binder: std::sync::Arc<dyn crate::net::UplinkBinder>,
     mut on_shutdown: ShutdownHooks,
 ) -> Result<()> {
     info!(
-        "starting srtla_send: local_srt_port={}, receiver={}:{}, ips_file={}, mode={}",
+        "starting srtla_send: local_srt_port={}, receiver={}, ips_file={}, mode={}",
         local_srt_port,
-        receiver_host,
-        receiver_port,
+        receiver,
         ips_file,
         config.mode()
     );
@@ -283,8 +345,8 @@ pub async fn run_sender_with_config(
     // looks the receiver up again.
     let answers = if links.is_empty() {
         SmallVec::new()
-    } else {
-        match unless_shutdown!(resolve_remote_all(receiver_host, receiver_port)) {
+    } else if let Some(receiver_host) = receiver.lookup_host() {
+        match unless_shutdown!(resolve_remote_all(receiver_host, receiver.port())) {
             Ok(answers) => answers,
             Err(e) => {
                 warn!(
@@ -294,15 +356,30 @@ pub async fn run_sender_with_config(
                 SmallVec::new()
             }
         }
+    } else {
+        receiver.pinned()
     };
-    let mut connections = unless_shutdown!(create_connections_from_links(
+    let mut connections = unless_shutdown!(connections::dial_connections(
         &links,
         &answers,
-        receiver_host,
-        receiver_port,
+        &receiver,
         &binder,
         &mut conn_io,
     ));
+    // A pair start that names uplinks but opens none fails, naming the families
+    // it tried (ADR-005); each source's own error is already logged. An empty
+    // list still waits for SIGHUP, and without the flag nothing changes.
+    if receiver.lookup_host().is_none() && !links.is_empty() && connections.is_empty() {
+        let ipv6 = links
+            .iter()
+            .filter(|spec| !spec.ip.to_canonical().is_ipv4())
+            .count();
+        return Err(PairUnavailable {
+            ipv4: links.len() - ipv6,
+            ipv6,
+        }
+        .into());
+    }
     if let Some(update) = startup_map {
         #[cfg(target_os = "linux")]
         if let Some(generation) = update.generation() {
@@ -409,7 +486,7 @@ pub async fn run_sender_with_config(
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
-            receiver_host,
+            receiver.lookup_host(),
             classic,
             srtla_core::utils::now_ms(),
             &mut all_failed_at,
@@ -500,8 +577,7 @@ pub async fn run_sender_with_config(
             let update = pending_map.take();
             #[cfg(target_os = "linux")]
             let birth = update.as_ref().and_then(links::MapUpdate::generation);
-            let staged =
-                connections::stage_reload(&plan, $answer, (receiver_host, receiver_port, &binder));
+            let staged = connections::stage_reload(&plan, $answer, (&receiver, &binder));
             #[cfg(target_os = "linux")]
             let staged = staged.map(|opened| {
                 let mut opened = opened?;
@@ -663,7 +739,7 @@ pub async fn run_sender_with_config(
                             &mut conn_io,
                             &mut reg,
                             &mut seq_tracker,
-                            receiver_host,
+                            receiver.lookup_host(),
                             classic,
                             tick_now_ms,
                             &mut all_failed_at,
@@ -732,7 +808,7 @@ pub async fn run_sender_with_config(
                             info!("applying queued connection changes: {} uplinks", new_links.len());
                             let plan = connections::ReloadPlan::inspect(&connections, &conn_io, &new_links);
                             if plan.needs_lookup() {
-                                reload_dns.start(new_links, plan.pinned, rehome.rehome_count(), (receiver_host, receiver_port), true);
+                                reload_dns.start(new_links, plan.pinned, rehome.rehome_count(), &receiver, true);
                             } else {
                                 apply_prepared_reload!(plan, None);
                             }
@@ -865,7 +941,7 @@ pub async fn run_sender_with_config(
             let answer = match action {
                 reload_dns::ReloadAction::Apply(answer) => answer,
                 reload_dns::ReloadAction::Replan => {
-                    reload_dns.start(links, plan.pinned, epoch, (receiver_host, receiver_port), false);
+                    reload_dns.start(links, plan.pinned, epoch, &receiver, false);
                     continue;
                 }
             };

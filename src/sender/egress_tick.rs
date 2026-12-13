@@ -21,7 +21,7 @@ use super::sequence::SequenceTracker;
 use super::uplink::{ConnIo, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for};
 use crate::net::{
     EgressPoll, RouteHealth, RouteTransition, SystemIfaceResolver, classify_route_transition,
-    observe_default_route,
+    observe_default_route_for,
 };
 
 /// What housekeeping should do next for this link.
@@ -41,7 +41,7 @@ pub async fn handle_egress(
     reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
     packet_tx: &UnboundedSender<UplinkPacket>,
     seq_tracker: &mut SequenceTracker,
-    receiver_host: &str,
+    receiver_host: Option<&str>,
     now_ms: u64,
 ) -> TickFlow {
     let route_before = io.route_health;
@@ -83,13 +83,13 @@ pub async fn handle_egress(
     }
 }
 
-/// The route invariant for this link right now.
+/// The route invariant for this link right now, in its own address family.
 ///
 /// An unmapped link names no interface, so there is nothing to observe and the
 /// answer stays `Unknown` — which asserts neither presence nor absence.
 fn observe_route(io: &ConnIo) -> RouteHealth {
     io.egress.iface().map_or(RouteHealth::Unknown, |iface| {
-        observe_default_route(iface.as_str())
+        observe_default_route_for(iface.as_str(), io.spec.ip)
     })
 }
 

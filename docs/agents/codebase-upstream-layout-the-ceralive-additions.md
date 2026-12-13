@@ -14,7 +14,7 @@ src/telemetry_doc.rs     ADR-001 document model                      src/telemet
 src/toml_config.rs       applied --config file (read once at startup)
 src/stats.rs             upstream snapshot + SessionBytes + bind-map report slot
 src/bind_map/            ADR-003 sidecar: parser, coherence, retry, resolve, report
-src/net/                 sockets (SourceIpBinder/DeviceBinder), spec, egress, route, batch I/O
+src/net/                 sockets (SourceIpBinder/DeviceBinder), spec, receiver, egress, route, batch I/O
 src/sender/              forwarding loop, links (ips file vs bind-map pair), connections,
                          reload guard, egress_tick, housekeeping, rehome, status
 src/sender/client_dedup.rs   forwards each SRT ACK/NAK to the client once
