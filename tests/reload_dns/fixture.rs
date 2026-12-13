@@ -426,8 +426,19 @@ impl Fixture {
         }
     }
 
+    fn connect_control(&self) -> UnixStream {
+        // The UDP listener reported by launch does not fence the detached
+        // control task. This message comes after it binds and sets permissions.
+        eventually("Unix control socket listener", || {
+            self.log()
+                .contains("unix control socket listening")
+                .then_some(())
+        });
+        UnixStream::connect(self.path("rpc")).expect("connect to ready control socket")
+    }
+
     pub fn stats(&self) -> Value {
-        let mut socket = UnixStream::connect(self.path("rpc")).unwrap();
+        let mut socket = self.connect_control();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -452,7 +463,7 @@ impl Fixture {
     }
 
     pub fn stats_feed(&self) -> StatsFeed {
-        let mut socket = UnixStream::connect(self.path("rpc")).unwrap();
+        let mut socket = self.connect_control();
         socket.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"subscribe\",\"params\":{\"topic\":\"stats\"}}\n").unwrap();
         let mut reader = BufReader::new(socket);
         let reply = read_json(&mut reader);
@@ -461,7 +472,7 @@ impl Fixture {
     }
 
     pub fn wait_next_stats(&self, predicate: impl Fn(&Value) -> bool) -> Value {
-        let mut socket = UnixStream::connect(self.path("rpc")).unwrap();
+        let mut socket = self.connect_control();
         let deadline = Instant::now() + BOUND;
         socket.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"subscribe\",\"params\":{\"topic\":\"stats\"}}\n").unwrap();
         socket
@@ -558,7 +569,7 @@ impl Fixture {
     }
 
     pub fn set_mode(&self, mode: &str) {
-        let mut socket = UnixStream::connect(self.path("rpc")).unwrap();
+        let mut socket = self.connect_control();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
