@@ -10,7 +10,7 @@
   brackets, zone, port or IPv4-mapped form) on the shared nonzero `SRTLA_PORT`. Any
   other value, or port 0, exits `1` before any bind, control socket or stats file. A
   start whose listed uplinks all fail to open exits with status `69` (`EX_UNAVAILABLE`,
-  provisional until the owner names a carrier; ADR-005); an empty list still waits for
+  confirmed 2026-12-16 in ADR-005); an empty list still waits for
   `SIGHUP`. Each uplink dials its own family's literal; startup,
   reload, reconnect, re-home and `--dry-run` never look the receiver up, and `SIGHUP`
   never changes the pair. Once running, recovery is unchanged: an all-down bond logs
