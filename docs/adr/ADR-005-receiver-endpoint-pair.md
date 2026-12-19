@@ -52,8 +52,8 @@ the device:
    opened (N IPv4, M IPv6 configured)`. Status 69 is the sender's carrier for
    the endpoint contract's "typed family-specific reason" (row 71 contract,
    section 4, Destination): a supervisor reads the status, never the text, and
-   already knows which families it listed. The owner has not named a carrier,
-   so this may change before release. The status does not depend on the log
+   already knows which families it listed. On 2026-12-16, the owner confirmed
+   status 69 for this startup failure. The status does not depend on the log
    or this report being written: with the flag, a log line that cannot be
    written is dropped instead of reported on stderr. Every other error the
    sender returns still exits 1, argument syntax errors are still usage
