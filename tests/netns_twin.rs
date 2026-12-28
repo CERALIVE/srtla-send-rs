@@ -34,7 +34,7 @@ use network_sim::twin::{Mapping, TwinRow, TwinStack};
 const REGISTERED: Duration = Duration::from_secs(45);
 /// One housekeeping tick detects an egress change; allow for scheduling noise.
 const TICK_DETECTED: Duration = Duration::from_secs(20);
-/// `CONN_TIMEOUT` is 15 s, and recovery needs a REG cycle on top.
+/// The sender defaults to 5 s. Allow for retry pacing and registration.
 const ACK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The periodic status log runs every 30 s; two intervals covers a bad landing.
 const STATUS_LOGGED: Duration = Duration::from_secs(75);
@@ -432,20 +432,50 @@ fn a_deleted_and_recreated_interface_recovers_on_the_new_ifindex() {
         .ifindex(1)
         .expect("the twin must have an ifindex");
 
+    // The startup log already proves active=2. Only consume new lines, in order.
+    // If the bounded log rolls over, fail rather than mistake old events for new ones.
+    let wait_for_fresh = |before: &str, events: &[&str], timeout: Duration| {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let log = stack.sender_log();
+            let fresh = log
+                .strip_prefix(before)
+                .expect("lost the replug log boundary");
+            // Ignore the remainder of a line already present at the boundary.
+            let mut lines = fresh.lines().skip(1);
+            let Some(missing) = events
+                .iter()
+                .find(|&&event| !lines.any(|line| line.contains(event)))
+            else {
+                return;
+            };
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing fresh event `{missing}` in order:\n{log}"
+            );
+            sleep(Duration::from_millis(200));
+        }
+    };
+    let label = stack.label(1);
+
     // When: the interface is unplugged.
+    let before_unplug = stack.sender_log();
     stack.topo.unplug(1).expect("unplug the twin");
 
     // Then: the link is marked removed instead of spinning the reconnect
     // backoff against a name the kernel no longer knows.
-    stack
-        .wait_for_log("egress interface is gone; link removed", TICK_DETECTED)
-        .expect("the disappearance must be detected within a tick");
+    wait_for_fresh(
+        &before_unplug,
+        &[&format!("{label}: egress interface is gone; link removed")],
+        TICK_DETECTED,
+    );
     assert!(
         stack.topo.ifindex(1).is_none(),
         "the interface must genuinely be gone"
     );
 
     // When: the same interface NAME comes back at a different index.
+    let before_replug = stack.sender_log();
     stack.topo.replug(1).expect("replug the twin");
     let new_ifindex = stack.topo.ifindex(1).expect("the replug must enumerate");
     assert_ne!(
@@ -453,19 +483,16 @@ fn a_deleted_and_recreated_interface_recovers_on_the_new_ifindex() {
         "the replug must produce a genuinely new ifindex, or this proves nothing"
     );
 
-    // Then: the sender recovers onto it rather than reusing the stale socket.
-    stack
-        .wait_for_log(
-            &format!(
-                "{} timed out; attempting full socket reconnection",
-                stack.label(1)
-            ),
-            ACK_TIMEOUT,
-        )
-        .expect("the stale binding must drive a reconnect");
-    stack
-        .wait_for_registered(2, REGISTERED)
-        .expect("the replugged twin must re-register");
+    // Egress recovery rebinds before the ACK timeout branch. REG2 and its
+    // reply can land in the same poll as the attempt, so keep the same boundary.
+    let events: &[&str] = &[
+        &format!("{label}: Reconnect attempt #"),
+        &format!("{label} marked for recovery; re-sending REG2"),
+        &format!("{label}: Reconnection successful, resetting retry pacing"),
+        "connection established (active=2)",
+    ];
+    wait_for_fresh(&before_replug, &events[..1], ACK_TIMEOUT);
+    wait_for_fresh(&before_replug, events, REGISTERED);
 
     // And: the proof is on the new netdev's own counters, which started at zero
     // when it was created — traffic there cannot have come from the old index.
