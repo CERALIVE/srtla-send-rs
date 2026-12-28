@@ -253,6 +253,22 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertTrue(all_features[0].has_arguments("--workspace"))
         self.assertTrue(all_features[0].is_bounded)
 
+    def test_ci_requires_the_complete_netns_gate(self) -> None:
+        workflow = load_workflow(CI)
+        self.assertIn("netns", workflow.job("ci-summary").needs)
+        job = workflow.job("netns")
+        self.assertEqual(job.needs, frozenset(("changes",)))
+        self.assertEqual(job.condition, "needs.changes.outputs.code == 'true'")
+        self.assertEqual(
+            [
+                (step.environment_value("NETNS_REQUIRED"), command.arguments)
+                for step in job.steps
+                for command in step.commands
+                if command.executable == "bash"
+            ],
+            [("1", ("scripts/netns_test_gate.sh",))],
+        )
+
     def test_every_ci_job_is_time_limited(self) -> None:
         # Without a limit a hung step holds the run for GitHub's 360 minutes.
         # BaseLoader keeps the literal text: safe_load reads 036 as octal 30.

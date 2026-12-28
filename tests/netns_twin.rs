@@ -11,8 +11,8 @@
 //! Each scenario runs in its own set of namespaces (sender + one NAT carrier per
 //! twin + receiver), so nothing here touches the host's addresses, routes, or
 //! netfilter rules, and every namespace is torn down on drop even if a test
-//! panics mid-way. Self-skips without netns privileges, `srtla_rec`,
-//! `srt-live-transmit`, `iptables`, or `python3`.
+//! panics mid-way. Missing netns privileges, `srtla_rec`, `srt-live-transmit`,
+//! `iptables` or `python3` fail required runs and skip optional ones.
 //!
 //! allow: SIZE_OK — one `cargo test --test` target is one file by construction,
 //! and `scripts/netns_test_gate.sh` registers targets, not scenarios. Splitting
@@ -51,8 +51,7 @@ fn skip_without_twin_deps() -> bool {
     }
     for tool in ["iptables", "python3"] {
         if check_binary(tool).is_none() {
-            eprintln!("Skipping: system tool '{tool}' not found");
-            return true;
+            return common::skip_or_fail(network_sim::SkipReason::MissingTool(tool.into()));
         }
     }
     false
@@ -81,6 +80,59 @@ fn carried_bytes(stack: &mut TwinStack, seconds: u64) -> Vec<u64> {
 
 fn count_lines_naming(log: &str, needle: &str) -> usize {
     log.lines().filter(|line| line.contains(needle)).count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_twin_tools_fail_only_when_required() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    // Give one real scenario a private PATH. Even the privilege probes only run `true`.
+    for (missing, present) in [("iptables", "python3"), ("python3", "iptables")] {
+        let bin = tempfile::tempdir().expect("private tool directory");
+        symlink("/bin/sh", bin.path().join("sh")).unwrap();
+        for tool in [
+            "ip",
+            "sudo",
+            "tc",
+            "ss",
+            "srtla_rec",
+            "srt-live-transmit",
+            present,
+        ] {
+            symlink("/bin/true", bin.path().join(tool)).unwrap();
+        }
+        for required in [None, Some("0"), Some("1")] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.env_clear().env("PATH", bin.path());
+            if let Some(value) = required {
+                child.env("NETNS_REQUIRED", value);
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "twin_modems_on_one_ip_both_register_and_carry_traffic",
+                    "--nocapture",
+                ])
+                .output()
+                .expect("run isolated twin scenario");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = format!("system tool '{missing}' not found");
+            if required == Some("1") {
+                assert!(!output.status.success(), "{stderr}");
+                assert!(
+                    stderr.contains(&format!(
+                        "NETNS_REQUIRED=1 but a dependency is missing: {reason}"
+                    )),
+                    "{stderr}"
+                );
+            } else {
+                assert!(output.status.success(), "{stderr}");
+                assert!(stderr.contains(&format!("Skipping: {reason}")), "{stderr}");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
