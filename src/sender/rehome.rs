@@ -513,6 +513,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn permitted_moves_prefer_an_untried_receiver_before_returning_to_a_failed_one() {
+        let (a, b, c) = (addr(1), addr(2), addr(3));
+        let mut bond = Bond::new(a).await;
+        let resolver = StubResolver::new(vec![Some(vec![b, c]), Some(vec![a, c])]);
+        let mut gate = RehomeGate::with_resolver(true, resolver.clone());
+
+        assert!(run_try_rehome(&mut bond, &mut gate, 61_000).await);
+        assert_eq!(bond.remotes(), vec![b]);
+        assert!(!run_try_rehome(&mut bond, &mut gate, 120_999).await);
+        assert_eq!(resolver.calls(), 1);
+        assert!(run_try_rehome(&mut bond, &mut gate, 121_000).await);
+        assert_eq!(bond.remotes(), vec![c]);
+        assert_eq!(bond.connections.len(), 2);
+        assert_eq!(gate.rehome_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn reordered_answers_cannot_split_waiting_links_between_two_receivers() {
+        let (a, b) = (addr(1), addr(2));
+        let mut bond = Bond::new(a).await;
+        let resolver = StubResolver::new(vec![Some(vec![b, a]), Some(vec![a, b])]);
+        let mut gate = RehomeGate::with_resolver(true, resolver.clone());
+        let generations = |bond: &Bond| {
+            bond.connections
+                .iter()
+                .map(|c| bond.conn_io[&c.conn_id].socket.generation())
+                .collect::<Vec<_>>()
+        };
+        let before = generations(&bond);
+        for now in [61_000, 121_000] {
+            assert!(!run_try_rehome(&mut bond, &mut gate, now).await);
+            assert_eq!(bond.remotes(), vec![a]);
+            assert_eq!(generations(&bond), before);
+        }
+        assert_eq!(resolver.calls(), 2);
+        assert_eq!(gate.rehome_count(), 0);
+    }
+
+    #[tokio::test]
     async fn the_opt_out_skips_the_lookup_entirely() {
         let old = addr(1);
         let mut bond = Bond::new(old).await;
