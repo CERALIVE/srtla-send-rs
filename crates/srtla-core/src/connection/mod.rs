@@ -505,6 +505,8 @@ pub struct SrtlaConnection {
     /// Recomputed on every selection pass, like `stall_gated`. Read by the
     /// shell to decide which links get duplicate probes.
     pub(crate) quality_excluded: bool,
+    /// Last exclusion by link quality, independent of temporary queue capacity.
+    pub(crate) policy_excluded: bool,
     /// Latest CC state from `LinkCcController::tick_all`. Drives the CC
     /// controller's own per-window bitrate backoff. It is intentionally
     /// *not* a routing-admission gate: `BackingOff` flips on a single
@@ -592,6 +594,7 @@ impl SrtlaConnection {
             weak: false,
             weak_for_delay: false,
             quality_excluded: false,
+            policy_excluded: false,
             cc_backing_off: false,
             cc_target_bps: 0,
             loss_degraded: false,

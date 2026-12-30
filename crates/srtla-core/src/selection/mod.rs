@@ -147,7 +147,9 @@ fn apply_stall_gate(
 ) {
     let mut any_healthy = false;
     for c in conns.iter_mut() {
-        if c.refresh_stall_state(current_time_ms, config) && kind.fits(c) {
+        if c.refresh_stall_state(current_time_ms, config)
+            && (!config.mode.is_classic() || kind.fits(c))
+        {
             any_healthy = true;
         }
     }

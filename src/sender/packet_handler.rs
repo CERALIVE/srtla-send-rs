@@ -1216,6 +1216,10 @@ mod tests {
                     assert_eq!(links[0].batch_sender.queued_count(), 256);
                 }
                 257 => {
+                    assert!(links[0].is_sole_carrier());
+                    assert!(!links[1].is_sole_carrier());
+                    assert!(!links[1].is_quality_excluded());
+                    assert_eq!(links[1].rejoin_ramp_multiplier(now), 1.0);
                     assert_eq!(links[0].in_flight_packets, 0);
                     for (link, count) in links.iter_mut().zip([256, 1]) {
                         let drained = link.take_batch(now);

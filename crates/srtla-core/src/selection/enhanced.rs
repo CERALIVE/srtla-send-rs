@@ -101,6 +101,10 @@ pub fn sole_carrier_handover(
     challenger_rtt_ms * margin <= incumbent_rtt_ms
 }
 
+fn policy_candidate(c: &SrtlaConnection, now: u64) -> bool {
+    !c.is_timed_out(now) && c.is_schedulable() && !c.stall_gated
+}
+
 /// Elect the one link that keeps carrying the payload while *every*
 /// schedulable link is quality-gated, and hold that choice steady.
 ///
@@ -125,21 +129,11 @@ pub fn sole_carrier_handover(
 /// by the usual penalty path) or because no link is a candidate at all, in
 /// which case the caller's existing full-pool fallback stands and the packet is
 /// never dropped for want of a carrier.
-fn elect_sole_carrier_for(
-    conns: &mut [SrtlaConnection],
+fn carrier_choice(
+    conns: &[SrtlaConnection],
     current_time_ms: u64,
-    any_quality_ok: bool,
-    kind: super::PacketKind,
-) -> Option<usize> {
-    if any_quality_ok {
-        for c in conns.iter_mut() {
-            c.release_sole_carrier(current_time_ms, HELD_OUT_REJOIN_RAMP_MS);
-        }
-        return None;
-    }
-
-    let candidate = |c: &SrtlaConnection| kind.eligible(c, current_time_ms);
-
+    candidate: impl Fn(&SrtlaConnection) -> bool,
+) -> (Option<usize>, bool) {
     let mut incumbent: Option<usize> = None;
     // Lowest smoothed RTT wins, and a link with no RTT yet cannot win on
     // absence of evidence. When *nothing* has been measured (every link still
@@ -196,7 +190,23 @@ fn elect_sole_carrier_for(
     // and resetting the clock each time would mean the hold never elapses and
     // a genuinely better link could never take over.
     let handover = matches!((incumbent, keep), (Some(inc), Some(k)) if inc != k);
+    (keep, handover)
+}
 
+/// Only the released link-health rules can change the persistent carrier.
+fn elect_sole_carrier(
+    conns: &mut [SrtlaConnection],
+    current_time_ms: u64,
+    any_quality_ok: bool,
+) -> Option<usize> {
+    if any_quality_ok {
+        for c in conns.iter_mut() {
+            c.release_sole_carrier(current_time_ms, HELD_OUT_REJOIN_RAMP_MS);
+        }
+        return None;
+    }
+    let candidate = |c: &SrtlaConnection| policy_candidate(c, current_time_ms);
+    let (keep, handover) = carrier_choice(conns, current_time_ms, candidate);
     for (i, c) in conns.iter_mut().enumerate() {
         let eligible_loser = keep.is_some() && candidate(c);
         c.set_sole_carrier(
@@ -331,16 +341,41 @@ pub(super) fn select_for_packet(
     // transient in-flight cap.
     let mut any_unconstrained = false;
     let mut any_quality_ok = false;
+    let mut pressure = false;
     for c in conns.iter() {
-        if kind.eligible(c, current_time_ms) && !c.weak && !c.loss_degraded {
+        if !policy_candidate(c, current_time_ms) {
+            continue;
+        }
+        pressure |= !kind.fits(c);
+        if !c.weak && !c.loss_degraded {
             any_quality_ok = true;
             if !any_unconstrained && !in_flight_cap_exceeded(c) {
                 any_unconstrained = true;
-                break;
             }
         }
     }
-    let sole_carrier = elect_sole_carrier_for(conns, current_time_ms, any_quality_ok, kind);
+    let elected = elect_sole_carrier(conns, current_time_ms, any_quality_ok);
+    let policy_unconstrained = any_unconstrained;
+    let mut sole_carrier = elected;
+    // If the healthy links are all full, lift the stall exclusion for this
+    // packet only. Never promote a stand-in or reset the incumbent's hold.
+    let mut lift_stall = false;
+    if pressure {
+        lift_stall = !conns.iter().any(|c| kind.eligible(c, current_time_ms));
+        let available = |c: &SrtlaConnection| {
+            kind.fits(c)
+                && c.is_schedulable()
+                && !c.is_timed_out(current_time_ms)
+                && (lift_stall || !c.stall_gated)
+        };
+        let healthy = |c: &SrtlaConnection| available(c) && !c.weak && !c.loss_degraded;
+        any_unconstrained = conns.iter().any(|c| healthy(c) && !in_flight_cap_exceeded(c));
+        sole_carrier = if conns.iter().any(healthy) {
+            None
+        } else {
+            carrier_choice(conns, current_time_ms, available).0
+        };
+    }
 
     // Decide who is held out of the payload rotation entirely, as opposed to
     // merely demoted, and score the remaining candidates in the same pass.
@@ -357,11 +392,18 @@ pub(super) fn select_for_packet(
     let mut current_score: Option<f64> = None;
 
     for (i, c) in conns.iter_mut().enumerate() {
-        let schedulable = kind.eligible(c, current_time_ms);
         let late = c.is_late_for_exclusion();
+        let policy_excluded = policy_candidate(c, current_time_ms)
+            && ((policy_unconstrained && late) || (elected.is_some() && Some(i) != elected));
+        c.set_policy_excluded(policy_excluded, current_time_ms, HELD_OUT_REJOIN_RAMP_MS);
+        if lift_stall {
+            c.apply_stall_gate_decision(false);
+        }
+        let schedulable = kind.eligible(c, current_time_ms);
         let excluded = schedulable
             && ((any_unconstrained && late) || (sole_carrier.is_some() && Some(i) != sole_carrier));
-        c.set_quality_excluded(excluded, current_time_ms, HELD_OUT_REJOIN_RAMP_MS);
+        // Priority and duplicate probes see this packet's eligible set.
+        c.quality_excluded = excluded;
 
         if !schedulable || excluded {
             continue;
@@ -496,14 +538,6 @@ mod tests {
     use crate::connection::SrtlaConnection;
     use crate::test_helpers::create_test_connections;
 
-    fn elect_sole_carrier(
-        conns: &mut [super::SrtlaConnection],
-        now: u64,
-        healthy: bool,
-    ) -> Option<usize> {
-        super::elect_sole_carrier_for(conns, now, healthy, crate::selection::PacketKind::Media)
-    }
-
     fn one_conn() -> SrtlaConnection {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(create_test_connections(1)).pop().unwrap()
@@ -582,6 +616,47 @@ mod tests {
             );
         }
         assert_eq!(conns[0].sole_carrier_elections(), 0, "no churn");
+    }
+
+    #[test]
+    fn control_reserve_and_full_queues_do_not_restart_the_carrier_hold() {
+        use crate::selection::PacketKind;
+
+        let mut links = two_conns();
+        failing(&mut links[0], 900.0);
+        failing(&mut links[1], 1000.0);
+        let now = 100_000;
+        for link in &mut links {
+            link.note_packet_received(now);
+            link.note_srtla_ack_proof(now);
+        }
+        let media = PacketKind::Media;
+        let control = PacketKind::Control;
+        let pick = |links: &mut [SrtlaConnection], kind, elapsed: u64| {
+            select_for_packet(links, None, now + elapsed, true, kind)
+        };
+        assert_eq!(pick(&mut links, media, 0), Some(0));
+        for seq in 0..256 {
+            links[0].queue_data_packet(&[0; 16], Some(seq), now);
+        }
+        assert_eq!(pick(&mut links, media, 1), Some(1));
+        assert_eq!(pick(&mut links, control, 2), Some(0));
+        for _ in 0..32 {
+            links[0].queue_data_packet(&[0x80; 16], None, now);
+        }
+        assert_eq!(pick(&mut links, control, 3), Some(1));
+        assert_eq!(links[0].sole_carrier_since_ms, now);
+        assert!(links[0].is_sole_carrier());
+        assert!(!links[1].is_sole_carrier());
+        assert_eq!(links[0].take_batch(now + 4).len(), 288);
+        links[0].handle_srt_ack(255, now + 4, false);
+        assert_eq!(pick(&mut links, media, 5), Some(0));
+        assert_eq!(links[0].rejoin_ramp_multiplier(now + 5), 1.0);
+        // A real improvement still earns the role at the original deadline.
+        failing(&mut links[1], 250.0);
+        assert_eq!(pick(&mut links, media, 1999), Some(0));
+        assert_eq!(pick(&mut links, media, 2000), Some(1));
+        assert_eq!(links[1].sole_carrier_elections(), 1);
     }
 
     #[test]

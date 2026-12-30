@@ -80,6 +80,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         weak: false,
         weak_for_delay: false,
         quality_excluded: false,
+        policy_excluded: false,
         cc_backing_off: false,
         cc_target_bps: 0,
         loss_degraded: false,
