@@ -740,6 +740,9 @@ fn spawn_receiver_dns_drift_check(receiver_host: &str, cached: SocketAddr, now: 
 }
 
 #[cfg(test)]
+mod reload_refusal;
+
+#[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
 
