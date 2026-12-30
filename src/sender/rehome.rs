@@ -356,6 +356,84 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn failed_rebind_sends_probes_control_and_data_only_to_the_new_receiver() {
+        use std::time::Duration;
+
+        use srtla_protocol::{MIN_CONTROL_PKT_LEN, SRTLA_TYPE_REG2, SRTLA_TYPE_REG2_LEN};
+
+        struct Refuse;
+        impl crate::net::UplinkBinder for Refuse {
+            fn bind(&self, _: &socket2::Socket, _: IpAddr) -> anyhow::Result<()> {
+                anyhow::bail!("replacement unavailable")
+            }
+        }
+
+        let old = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        old.set_nonblocking(true).unwrap();
+        let new = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = old.local_addr().unwrap();
+        let target = new.local_addr().unwrap();
+        let mut bond = Bond::new(addr).await;
+        let removed = bond.connections.pop().unwrap();
+        bond.conn_io.remove(&removed.conn_id);
+        let id = bond.connections[0].conn_id;
+        let io = bond.conn_io.get_mut(&id).unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let source = socket.local_addr().unwrap();
+        io.socket = Arc::new(crate::net::BatchUdpSocket::new(socket.into(), addr).unwrap());
+        io.binder = Arc::new(Refuse);
+        let generation = io.socket.generation();
+        let (tx, _rx) = create_uplink_channel();
+        rehome_bond(
+            &mut bond.connections,
+            &mut bond.conn_io,
+            &mut bond.reg,
+            &mut bond.seq_tracker,
+            &mut bond.reader_handles,
+            &tx,
+            &[target],
+            now_ms(),
+        )
+        .await;
+        let io = &bond.conn_io[&id];
+        assert_eq!(io.remote, target);
+        assert_eq!(io.socket.generation(), generation);
+        io.send_control_padded(&[7, 8]).await.unwrap();
+        let data = [0; 16];
+        bond.connections[0].queue_data_packet(&data, Some(0), now_ms());
+        crate::sender::flush_all_batches(
+            &mut bond.connections,
+            &mut bond.conn_io,
+            &mut bond.seq_tracker,
+        )
+        .await;
+
+        assert_eq!(
+            old.recv(&mut [0; 1500]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let mut control = [0; MIN_CONTROL_PKT_LEN];
+        control[..2].copy_from_slice(&[7, 8]);
+        for index in 0..3 {
+            let mut buf = [0; 1500];
+            let (n, from) = tokio::time::timeout(Duration::from_secs(2), new.recv_from(&mut buf))
+                .await
+                .expect("missing datagram after failed rebind")
+                .unwrap();
+            assert_eq!(from, source);
+            match index {
+                0 => {
+                    assert_eq!(n, SRTLA_TYPE_REG2_LEN);
+                    assert_eq!(buf[..2], SRTLA_TYPE_REG2.to_be_bytes());
+                }
+                1 => assert_eq!(&buf[..n], control.as_slice()),
+                _ => assert_eq!(&buf[..n], data.as_slice()),
+            }
+        }
+    }
+
     async fn run_try_rehome(bond: &mut Bond, gate: &mut RehomeGate, now: u64) -> bool {
         let (packet_tx, _packet_rx) = create_uplink_channel();
         gate.try_rehome(
