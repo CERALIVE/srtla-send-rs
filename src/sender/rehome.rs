@@ -309,12 +309,7 @@ async fn rehome_bond(
     // everything else back to pre-REG1, including the probing state machine.
     // Re-probing then picks the REG1 target by RTT just like a fresh start.
     reg.reset_for_rehome();
-    let probes = reg.start_probing(connections, now);
-    for (conn_id, pkt) in probes {
-        if let Some(io) = conn_io.get(&conn_id) {
-            let _ = io.send_control_padded(&pkt).await;
-        }
-    }
+    super::housekeeping::start_probes(connections, conn_io, reg, now).await;
 }
 
 #[cfg(test)]

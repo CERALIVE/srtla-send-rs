@@ -260,6 +260,19 @@ pub async fn handle_housekeeping(
     Ok(())
 }
 
+pub(super) async fn start_probes(
+    connections: &mut [SrtlaConnection],
+    io: &ConnIoMap,
+    reg: &mut SrtlaRegistrationManager,
+    now: u64,
+) {
+    for (id, packet) in reg.start_probing(connections, now) {
+        if let Some(link) = io.get(&id) {
+            let _ = link.send_control_padded(&packet).await;
+        }
+    }
+}
+
 pub(super) async fn send_registration(
     conn: &SrtlaConnection,
     io: &ConnIo,
@@ -531,6 +544,84 @@ mod tests {
             "the all-failed timeout must fire once a full {GLOBAL_TIMEOUT_MS}ms has elapsed since \
              failure"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_refused_initial_probe_reaches_the_second_link_before_selection() {
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        use srtla_protocol::{SRTLA_TYPE_REG2, SRTLA_TYPE_REG2_LEN};
+        use tokio::time::timeout;
+
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut bond = RehomeFixture::new(receiver.local_addr().unwrap()).await;
+        bond.reg.has_connected = false;
+        for link in &mut bond.connections {
+            link.connected = false;
+        }
+        let (a, b) = (bond.connections[0].conn_id, bond.connections[1].conn_id);
+        let io = &bond.conn_io;
+        let first = io[&a].socket.get_ref().local_addr().unwrap();
+        let socket = &io[&b].socket;
+        let second = socket.get_ref().local_addr().unwrap();
+        socket
+            .refuse_control_once
+            .store(SRTLA_TYPE_REG2, Ordering::Relaxed);
+        let reg = &mut bond.reg;
+        let links = &mut bond.connections;
+        start_probes(links, io, reg, 10_000).await;
+        assert_eq!(socket.refuse_control_once.load(Ordering::Relaxed), 0);
+        let mut probe = [0; 1500];
+        let (n, from) = receiver.recv_from(&mut probe).unwrap();
+        assert_eq!((n, from), (SRTLA_TYPE_REG2_LEN, first));
+        assert_eq!(probe[..2], SRTLA_TYPE_REG2.to_be_bytes());
+        assert_ne!(probe[..n], reg.current_group_reg2());
+        assert!(!reg.is_awaiting_reg3(b));
+
+        let limit = Duration::from_secs(2);
+        timeout(limit, socket.get_ref().writable())
+            .await
+            .unwrap()
+            .unwrap();
+        let ready = {
+            let mut wait = std::pin::pin!(writable_registration(reg, io));
+            wait.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        };
+        if let Poll::Ready(id) = ready {
+            assert_eq!(id, b);
+            retry_write(id, links, io, reg, 10_010, false).await;
+        }
+        let mut buf = [0; 1500];
+        let (len, peer) = receiver
+            .recv_from(&mut buf)
+            .expect("reachable second link lost its refused probe");
+        assert_eq!(peer, second);
+        assert_eq!(&buf[..len], &probe[..n]);
+        assert!(!reg.is_awaiting_reg3(b));
+        assert_eq!(reg.pending_timeout_at_ms(), 12_000);
+        assert!(reg.deferred_writes().is_empty());
+        assert_eq!(
+            receiver.recv_from(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // A is silent. Only B answers the probe on the wire.
+        receiver
+            .send_to(&srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes(), peer)
+            .unwrap();
+        let response = socket.get_ref().recv_from(&mut buf);
+        let (len, _) = timeout(limit, response).await.unwrap().unwrap();
+        let reply = reg.process_registration_packet(b, &buf[..len], 10_020);
+        assert!(reply.is_some());
+        assert!(!reg.check_probing_complete(11_999));
+        assert!(reg.check_probing_complete(12_000));
+        assert_eq!(reg.selected_conn_id(), Some(b));
+        let sends = reg.reg_driver_pending_sends(links, 12_000);
+        assert_eq!(sends.reg1.unwrap().0, b);
     }
 
     #[cfg(target_os = "linux")]
