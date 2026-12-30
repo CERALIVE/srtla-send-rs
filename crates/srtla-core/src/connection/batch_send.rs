@@ -51,7 +51,7 @@ struct QueuedPacket {
     len: u32,
     seq: Option<u32>,
     queue_time_ms: u64,
-    offered: bool,
+    ack_prunable: bool,
 }
 
 /// Contiguous drained batch of datagrams ready for `sendmmsg`.
@@ -230,7 +230,9 @@ impl BatchSender {
             len,
             seq,
             queue_time_ms: current_time_ms,
-            offered: false,
+            // The original may arrive before a queued retry reaches the socket.
+            // Duplicate probes also carry the R bit but have no tracked sequence.
+            ack_prunable: seq.is_some() && srtla_protocol::SrtData::is_retransmit(data),
         });
 
         self.entries.len() >= self.regime.batch_size()
@@ -243,7 +245,7 @@ impl BatchSender {
             return;
         }
         for entry in &mut batch.entries[sent..offered] {
-            entry.offered = true;
+            entry.ack_prunable = true;
         }
         if sent != 0 {
             let bytes = batch.entries[sent].offset;
@@ -257,15 +259,15 @@ impl BatchSender {
         self.buf = batch.buf;
     }
 
-    /// A cumulative ACK can retire refused copies, never a fresh original
+    /// A cumulative ACK can retire retries and refused copies, never a fresh original
     /// that has not reached a send attempt. Compact the byte slab as well.
     pub(super) fn discard_delivered(&mut self, ack: i32) {
-        if !self.entries.first().is_some_and(|entry| entry.offered) {
+        if self.entries.is_empty() {
             return;
         }
         let mut end = 0;
         self.entries.retain_mut(|entry| {
-            if entry.offered
+            if entry.ack_prunable
                 && let Some(seq) = entry.seq
                 && !crate::seq::seq_after(seq as i32, ack)
             {
@@ -374,6 +376,24 @@ impl BatchSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unoffered_retry_is_not_a_fresh_original_at_sequence_wrap() {
+        let mut sender = BatchSender::new();
+        let mut retry = [0; 16];
+        retry[..4].copy_from_slice(&0x7fff_ffff_u32.to_be_bytes());
+        srtla_protocol::SrtData::set_retransmit(&mut retry);
+        sender.queue_packet(b"next", Some(1), 0);
+        sender.queue_packet(&retry, Some(0x7fff_ffff), 0);
+        sender.queue_packet(b"fresh", Some(0), 0);
+        sender.queue_packet(&retry, None, 0);
+        let batch = sender.drain(15);
+        sender.restore(batch, 0, 1);
+        sender.discard_delivered(0);
+        let remaining = sender.drain(30);
+        let expected: [&[u8]; 3] = [b"next", b"fresh", &retry];
+        assert_eq!(remaining.datagrams().as_slice(), expected);
+    }
 
     #[test]
     fn short_writes_and_wrapped_acks_reclaim_only_offered_bytes() {
