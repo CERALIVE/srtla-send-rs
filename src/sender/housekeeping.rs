@@ -568,7 +568,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n], pkt.as_slice());
-        assert!(bond.reg.reg_driver_pending_sends(links, 1100).reg1.is_none());
+        let next = bond.reg.reg_driver_pending_sends(links, 1100);
+        assert!(next.reg1.is_none());
     }
 
     #[cfg(target_os = "linux")]
