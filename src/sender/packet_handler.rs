@@ -584,10 +584,7 @@ pub async fn handle_srt_datagram(
     );
 
     if let Some(sel_idx) = sel_idx {
-        if let Some(event) = no_link_log.on_forwarded(packet_time_ms) {
-            log_event(event, src);
-        }
-        forward_via_connection(
+        let admitted = forward_via_connection(
             sel_idx,
             pkt,
             seq,
@@ -598,6 +595,12 @@ pub async fn handle_srt_datagram(
             packet_time_ms,
         )
         .await;
+        if !admitted {
+            return;
+        }
+        if let Some(event) = no_link_log.on_forwarded(packet_time_ms) {
+            log_event(event, src);
+        }
         if let Some(probe_seq) = seq {
             send_stall_probes(
                 sel_idx,
@@ -625,9 +628,14 @@ pub async fn forward_via_connection(
     last_selected_idx: &mut Option<usize>,
     seq_tracker: &mut SequenceTracker,
     packet_time_ms: u64,
-) {
-    if sel_idx >= connections.len() {
-        return;
+) -> bool {
+    let Some(target) = connections.get(sel_idx) else {
+        return false;
+    };
+    // A refused retry still belongs to the old carrier. Do not reroute,
+    // count bytes, or change the selection cache until admission succeeds.
+    if seq.is_some() && !target.batch_sender.accepts_data() {
+        return false;
     }
     if *last_selected_idx != Some(sel_idx) {
         if let Some(prev_idx) = *last_selected_idx {
@@ -695,6 +703,7 @@ pub async fn forward_via_connection(
             flush_connection(conn, io, seq_tracker, "batch flush", packet_time_ms).await;
         }
     }
+    true
 }
 
 /// Duplicate-packet probing on links held out of the rotation (librist-style
@@ -1206,7 +1215,10 @@ mod tests {
             assert_eq!(seq, None);
         }
         assert_eq!(links[0].data_packets_queued_total(), 256);
-        assert_eq!(links[0].telemetry(1015).bytes_sent_total, 256 * 24 + 32 * 16);
+        assert_eq!(
+            links[0].telemetry(1015).bytes_sent_total,
+            256 * 24 + 32 * 16
+        );
     }
 
     #[cfg(target_os = "linux")]

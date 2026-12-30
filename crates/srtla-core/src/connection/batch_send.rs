@@ -206,6 +206,11 @@ impl BatchSender {
         }
     }
 
+    /// A blocked socket may retain at most eight batches of media.
+    pub fn accepts_data(&self) -> bool {
+        self.entries.len() < 8 * BATCH_SEND_SIZE
+    }
+
     /// Queue a data packet for batched sending
     ///
     /// Returns true if the queue should be flushed (threshold reached)

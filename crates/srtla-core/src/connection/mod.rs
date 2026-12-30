@@ -775,7 +775,7 @@ impl SrtlaConnection {
         if !(self.stall_gated || self.quality_excluded) || !self.connected {
             return None;
         }
-        if !self.stall_probe_due() {
+        if !self.stall_probe_due() || !self.batch_sender.accepts_data() {
             return None;
         }
         let mut probe: SmallVec<u8, 1500> = SmallVec::from_slice_copy(pkt);
