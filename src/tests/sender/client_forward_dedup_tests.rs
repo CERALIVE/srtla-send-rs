@@ -113,6 +113,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blocked_ack_can_be_delivered_once_by_a_writable_sibling() {
+        let mut bond = Bond::new(3).await;
+        let ack = full_ack(1, 100);
+        // A fresh Tokio socket has not yet observed write readiness.
+        bond.listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        bond.receive_on(0, &ack).await;
+        assert_eq!(bond.instant_rx.len(), 1);
+        bond.listener.writable().await.unwrap();
+        bond.receive_on(1, &ack).await;
+        bond.receive_on(2, &ack).await;
+        bond.listener
+            .send_to(b"end", bond.client.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0; 64];
+        for expected in [ack.as_slice(), b"end"] {
+            let n = tokio::time::timeout(Duration::from_secs(2), bond.client.recv(&mut buf))
+                .await
+                .expect("missing ACK or end marker")
+                .unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
+    }
+
+    #[tokio::test]
     async fn one_ack_copy_reaches_the_client_once() {
         let mut bond = Bond::new(1).await;
         let ack = full_ack(1, 100);
