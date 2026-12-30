@@ -230,6 +230,7 @@ impl Cli {
             stall_min_in_flight,
             stall_ack_stale_ms,
             conn_timeout_ms,
+            no_rehome,
             listen_addr,
         );
     }

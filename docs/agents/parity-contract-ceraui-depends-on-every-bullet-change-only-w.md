@@ -228,7 +228,8 @@
   `1000..=60000` ms and also settable at runtime via `set_conn_timeout`. The 15 s value
   that matches the receiver's `CONN_TIMEOUT` is **not baked into the binary**; the CeraUI
   package sets it on the command line. Do not change the constant here.
-- **Re-home and stall deselect are upstream defaults, ON.** `--no-rehome` and
+- **Re-home and stall deselect are upstream defaults, ON.** The command line
+  takes precedence over TOML `no_rehome` and `no_stall_deselect`. `--no-rehome` and
   `--no-stall-deselect` are the opt-outs. Neither is a CERALIVE experimental flag; they
   are upstream behavior and are documented by upstream's README sections below.
 - **`-v/--version`** is operator-visible (CeraUI renders it in Settings → Versions).
