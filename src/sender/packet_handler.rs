@@ -6,6 +6,7 @@ use srtla_core::connection::{SrtlaConnection, SrtlaIncoming};
 use srtla_core::registration::SrtlaRegistrationManager;
 use srtla_core::selection::select_connection_idx;
 use srtla_core::seq::srt_ack_last_acked;
+use srtla_protocol::{ControlPacket, SRTLA_TYPE_REG_NGP};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, info, trace, warn};
@@ -289,6 +290,11 @@ pub(crate) async fn handle_uplink_packet_at(
         return;
     }
     if let Some(idx) = connections.iter().position(|c| c.conn_id == packet.conn_id) {
+        // A link can register or leave between housekeeping ticks. Only a
+        // current socket may trigger the decision to start a new group.
+        if ControlPacket::packet_type(&packet.bytes) == Some(SRTLA_TYPE_REG_NGP) {
+            reg.update_active_connections(connections);
+        }
         match super::uplink_recv::process_uplink_packet_at(
             &mut connections[idx],
             reg,
