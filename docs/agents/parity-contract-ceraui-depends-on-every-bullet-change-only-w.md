@@ -162,6 +162,9 @@
   family's uplinks until the next reload, and an answer no uplink can reach is refused.
   Every send uses `ConnIo.remote`, even if the replacement bind failed and the
   socket predates the move. Reads remain unconnected.
+  Only after all current addresses disappear and a move is allowed, prefer
+  untried answers within each family. Registration clears the outage history.
+  Reordering alone never triggers a move.
   A failed lookup at startup dials nothing and waits for `SIGHUP` (fork behaviour, no
   crash loop). An IPv4-mapped source (`::ffff:a.b.c.d`) counts as IPv4: it gets an IPv4
   socket bound to the plain address by both the source-IP and the device binder, and

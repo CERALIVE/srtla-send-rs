@@ -76,6 +76,9 @@ pub struct RehomeGate {
     /// When we last spent a probe slot. `None` = never, so the first dead bond
     /// gets its lookup immediately.
     last_probe_ms: Option<u64>,
+    /// Departed receivers, oldest first. A fresh answer may list one again
+    /// while the bond is still down.
+    tried: ResolvedAddrs,
     /// Completed migrations. Log-only telemetry: [`crate::stats::StatsSnapshot`]
     /// is a published JSON/Prometheus contract and this counter is not worth
     /// widening it for.
@@ -88,6 +91,7 @@ impl RehomeGate {
             enabled,
             resolver: Arc::new(DnsResolver),
             last_probe_ms: None,
+            tried: ResolvedAddrs::new(),
             rehomes: 0,
         }
     }
@@ -95,6 +99,10 @@ impl RehomeGate {
     #[cfg(any(unix, test, feature = "test-internals"))]
     pub fn rehome_count(&self) -> u64 {
         self.rehomes
+    }
+
+    pub(super) fn clear_outage(&mut self) {
+        self.tried.clear();
     }
 
     /// Claim this tick's probe slot, or report that the rate limit (or the
@@ -145,7 +153,7 @@ impl RehomeGate {
             return false;
         }
 
-        let Some(fresh) = self
+        let Some(mut fresh) = self
             .resolver
             .resolve(receiver_host.to_string(), pinned.port())
             .await
@@ -183,6 +191,13 @@ impl RehomeGate {
             answers.join(", ")
         );
 
+        // Only rank answers after the whole-bond drift and family gates pass.
+        // Keep DNS order for unseen addresses and try the least recent first
+        // once all are known. Bound history to this answer plus the old pins.
+        self.tried.retain(|addr| fresh.contains(addr));
+        fresh.sort_by_key(|addr| self.tried.iter().position(|previous| previous == addr));
+        self.tried.extend(current);
+
         rehome_bond(
             connections,
             conn_io,
@@ -208,6 +223,7 @@ impl RehomeGate {
             enabled,
             resolver,
             last_probe_ms: None,
+            tried: ResolvedAddrs::new(),
             rehomes: 0,
         }
     }

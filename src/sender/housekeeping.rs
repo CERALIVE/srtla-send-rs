@@ -145,6 +145,9 @@ pub async fn handle_housekeeping(
     // Update active connections count (matches C implementation behavior)
     // C code resets active_connections=0 then counts non-timed-out connections
     reg.update_active_connections(connections);
+    if connections.is_empty() || connections.iter().any(|conn| conn.connected) {
+        rehome.clear_outage();
+    }
 
     // drive registration (send REG1/REG2 as needed)
     let sends = reg.reg_driver_pending_sends(connections, current_ms);
