@@ -123,10 +123,7 @@ mod tests {
         bond.listener.writable().await.unwrap();
         bond.receive_on(1, &ack).await;
         bond.receive_on(2, &ack).await;
-        let (addr, queued) = bond.instant_rx.try_recv().unwrap();
-        bond.dedup
-            .retry_ack(&bond.listener, &bond.instant_tx, addr, &queued);
-        assert!(bond.instant_rx.is_empty());
+        // The first marker proves delivery without help from the queued write.
         bond.listener
             .send_to(b"end", bond.client.local_addr().unwrap())
             .await
@@ -144,6 +141,20 @@ mod tests {
             1,
             "fallback must still be queued when sibling delivery is observed"
         );
+
+        let (addr, queued) = bond.instant_rx.try_recv().unwrap();
+        assert_eq!(addr, bond.client.local_addr().unwrap());
+        assert_eq!(queued.as_slice(), ack.as_slice());
+        bond.dedup
+            .retry_ack(&bond.listener, &bond.instant_tx, addr, &queued);
+        assert!(bond.instant_rx.is_empty());
+        // The next datagram must be this marker, not a duplicate ACK.
+        bond.listener.send_to(b"drained", addr).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), bond.client.recv(&mut buf))
+            .await
+            .expect("missing fallback drain marker")
+            .unwrap();
+        assert_eq!(&buf[..n], b"drained");
     }
 
     #[tokio::test]
