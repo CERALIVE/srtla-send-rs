@@ -235,7 +235,9 @@ impl ClientDedup {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if self.pending.len() < ACK_RING_SIZE
                     && !self.pending.contains_key(&key)
-                    && queue.send((addr, SmallVec::from_slice_copy(packet))).is_ok()
+                    && queue
+                        .send((addr, SmallVec::from_slice_copy(packet)))
+                        .is_ok()
                 {
                     self.pending.insert(key, false);
                 }

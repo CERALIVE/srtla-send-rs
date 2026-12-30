@@ -23,7 +23,6 @@ mod uplink_recv;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 pub(crate) use client_dedup::ClientDedup;
