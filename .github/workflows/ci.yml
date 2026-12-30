@@ -559,7 +559,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Fail if any dependency failed or was cancelled
+      - name: Require success except for documentation skips
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
           CODE: ${{ needs.changes.outputs.code }}
@@ -568,13 +568,14 @@ jobs:
           echo "dependency results: ${RESULTS}"
           for result in ${RESULTS}; do
             case "${result}" in
+              success) ;;
               skipped)
                 if [[ "$CODE" != false ]]; then
                   echo "::error::a required code job was skipped"
                   exit 1
                 fi
                 ;;
-              failure|cancelled)
+              *)
                 echo "::error::a required job reported '${result}'"
                 exit 1
                 ;;

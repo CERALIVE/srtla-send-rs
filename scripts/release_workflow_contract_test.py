@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import unittest
 from pathlib import Path
 from typing import Final
@@ -36,6 +37,27 @@ MIRI_FILTERS: Final = (
 
 
 class ReleaseWorkflowContractTests(unittest.TestCase):
+    def test_ci_summary_requires_completed_code_jobs(self) -> None:
+        summary = yaml.safe_load(CI.read_text(encoding="utf-8"))["jobs"]["ci-summary"]
+        for code, dependency, expected in (
+            ("true", "success", 0),
+            ("false", "skipped", 0),
+            ("true", "skipped", 1),
+            ("true", "failure", 1),
+            ("true", "cancelled", 1),
+            ("true", "abandoned", 1),
+            ("false", "abandoned", 1),
+        ):
+            with self.subTest(code=code, dependency=dependency):
+                result = subprocess.run(
+                    ["bash", "-c", summary["steps"][-1]["run"]],
+                    env={"CODE": code, "RESULTS": f"success {dependency}"},
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
     def test_release_debs_build_against_bookworm_glibc(self) -> None:
         with RELEASE.open(encoding="utf-8") as workflow_file:
             workflow = yaml.safe_load(workflow_file)
