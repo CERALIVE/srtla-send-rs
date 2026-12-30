@@ -220,7 +220,8 @@ mod tests {
                 _ => panic!("obsolete DNS must not dial, intent must survive"),
             };
             let target = Receiver::host(pinned.0, port);
-            let staged = stage_best_effort(stage_reload(&plan, fresh, (&target, &binder)));
+            let openings = stage_reload(&plan, fresh, (&target, &binder));
+            let staged = stage_best_effort(&plan, openings).expect("the pinned link survives");
             apply_reload(
                 ReloadPool {
                     connections: &mut connections,

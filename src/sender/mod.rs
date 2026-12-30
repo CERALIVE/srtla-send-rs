@@ -615,8 +615,9 @@ pub async fn run_sender_with_receiver(
                     }
                 }
                 update => {
-                    let staged = connections::stage_best_effort(staged);
-                    commit_reload!(plan, staged, update);
+                    if let Some(staged) = connections::stage_best_effort(&plan, staged) {
+                        commit_reload!(plan, staged, update);
+                    }
                 }
             }
         }};

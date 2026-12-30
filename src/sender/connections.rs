@@ -83,7 +83,10 @@ pub async fn apply_connection_changes(
         None
     };
     let receiver = Receiver::host(receiver_host, receiver_port);
-    let staged = stage_best_effort(stage_reload(&plan, fresh, (&receiver, binder)));
+    let openings = stage_reload(&plan, fresh, (&receiver, binder));
+    let Some(staged) = stage_best_effort(&plan, openings) else {
+        return;
+    };
     apply_reload(
         ReloadPool {
             connections,
@@ -216,9 +219,10 @@ pub(super) fn stage_reload<'a>(
 }
 
 pub(super) fn stage_best_effort(
+    plan: &ReloadPlan,
     staged: impl Iterator<Item = Result<Option<OpenedUplink>>>,
-) -> StagedUplinks {
-    staged
+) -> Option<StagedUplinks> {
+    let staged: StagedUplinks = staged
         .map(|result| match result {
             Ok(opened) => opened,
             Err(error) => {
@@ -226,7 +230,16 @@ pub(super) fn stage_best_effort(
                 None
             }
         })
-        .collect()
+        .collect();
+    // A survivor needs no opening. Only an explicit empty request may clear the pool.
+    if !plan.desired.is_empty()
+        && plan.claimed.iter().all(Option::is_none)
+        && staged.iter().all(Option::is_none)
+    {
+        warn!("refusing reload: no usable uplinks; keeping current connections");
+        return None;
+    }
+    Some(staged)
 }
 
 pub(super) fn apply_reload(pool: ReloadPool<'_>, plan: ReloadPlan, staged: StagedUplinks) {

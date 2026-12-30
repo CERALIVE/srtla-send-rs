@@ -147,7 +147,9 @@
 - **IP-list reload (`SIGHUP`)** keeps surviving uplinks' sockets and registrations (no
   re-handshake) and rebuilds the pool in file order. A reload resolving to zero valid
   source IPs is refused with a specific log and the stream keeps running on the
-  existing links (`src/sender/reload.rs`).
+  existing links (`src/sender/reload.rs`). Best-effort staging also refuses a
+  nonempty list when no link survives and no socket opens, before changing the
+  pool or publishing a new disposition (`src/sender/connections.rs`).
 - **Receiver address per family (upstream `5a9ae03`, `208fb98`, `46d3c99`).** The
   receiver name is looked up once for the bond, and each uplink dials the first answer in
   its own address family; an uplink whose family the answers lack is not dialed. A reload
