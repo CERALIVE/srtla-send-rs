@@ -90,6 +90,8 @@ mod unix_impl {
         pub(crate) send_budget: std::sync::Mutex<Option<usize>>,
         #[cfg(test)]
         pub(crate) blocked: std::sync::atomic::AtomicBool,
+        #[cfg(test)]
+        pub(crate) refuse_control_once: std::sync::atomic::AtomicU16,
     }
 
     impl BatchUdpSocket {
@@ -113,6 +115,8 @@ mod unix_impl {
                 send_budget: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 blocked: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                refuse_control_once: std::sync::atomic::AtomicU16::new(0),
             })
         }
 
@@ -197,6 +201,16 @@ mod unix_impl {
         ///
         /// Returns WouldBlock if the socket is not ready.
         pub fn try_send(&self, buf: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
+            #[cfg(test)]
+            if let Some(kind) = srtla_protocol::ControlPacket::packet_type(buf)
+                && kind != 0
+                && self
+                    .refuse_control_once
+                    .compare_exchange(kind, 0, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return Err(ErrorKind::WouldBlock.into());
+            }
             let n = SockRef::from(&self.inner).send_to(buf, &peer.into())?;
             self.record_sent();
             Ok(n)

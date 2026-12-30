@@ -440,6 +440,92 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_refused_reg1_does_not_start_the_reply_timeout() {
+        use std::sync::atomic::Ordering;
+
+        use srtla_protocol::{REG2_TIMEOUT, SRTLA_TYPE_REG1, SRTLA_TYPE_REG1_LEN};
+
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut bond = RehomeFixture::new(peer.local_addr().unwrap()).await;
+        let removed = bond.connections.pop().unwrap();
+        bond.conn_io.remove(&removed.conn_id);
+        let mut gate = RehomeGate::new(false);
+        let now = 10_000;
+        bond.keep_all_uplinks_live(now);
+        bond.connections[0].connected = false;
+        bond.reg.has_connected = false;
+        let id = bond.connections[0].conn_id;
+        bond.reg.start_probing(&mut bond.connections, now);
+        bond.reg.handle_probe_response(id, now + 1);
+        let socket = bond.conn_io[&id].socket.clone();
+        socket
+            .refuse_control_once
+            .store(SRTLA_TYPE_REG1, Ordering::Relaxed);
+        bond.tick(&mut gate, now + 2).await.unwrap();
+        assert_eq!(socket.refuse_control_once.load(Ordering::Relaxed), 0);
+        assert_eq!(bond.reg.pending_reg2_conn(), None);
+        assert_eq!(bond.reg.pending_timeout_at_ms(), 0);
+        assert_eq!(bond.reg.selected_conn_id(), Some(id));
+
+        bond.tick(&mut gate, now + 1002).await.unwrap();
+        assert_eq!(bond.reg.pending_reg2_conn(), Some(id));
+        assert_eq!(
+            bond.reg.pending_timeout_at_ms(),
+            now + 1002 + REG2_TIMEOUT * 1000
+        );
+        let mut buf = [0; 1500];
+        let mut starts = 0;
+        while let Ok(n) = peer.recv(&mut buf) {
+            if buf[..2] == SRTLA_TYPE_REG1.to_be_bytes() {
+                assert_eq!(n, SRTLA_TYPE_REG1_LEN);
+                starts += 1;
+            }
+        }
+        assert_eq!(starts, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_refused_broadcast_only_retries_the_unsent_member() {
+        use std::sync::atomic::Ordering;
+
+        use srtla_protocol::SRTLA_TYPE_REG2;
+
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut bond = RehomeFixture::new(peer.local_addr().unwrap()).await;
+        let mut gate = RehomeGate::new(false);
+        bond.keep_all_uplinks_live(10_000);
+        for link in &mut bond.connections {
+            link.connected = false;
+        }
+        let blocked = bond.connections[0].conn_id;
+        let ready = bond.connections[1].conn_id;
+        let socket = bond.conn_io[&blocked].socket.clone();
+        socket
+            .refuse_control_once
+            .store(SRTLA_TYPE_REG2, Ordering::Relaxed);
+        bond.reg.set_broadcast_reg2_pending(true);
+        bond.tick(&mut gate, 10_000).await.unwrap();
+        assert_eq!(socket.refuse_control_once.load(Ordering::Relaxed), 0);
+        assert!(!bond.reg.is_awaiting_reg3(blocked));
+        assert!(bond.reg.is_awaiting_reg3(ready));
+        bond.tick(&mut gate, 11_000).await.unwrap();
+        assert!(bond.reg.is_awaiting_reg3(blocked));
+        let mut sources = Vec::new();
+        let mut buf = [0; 1500];
+        while let Ok((n, from)) = peer.recv_from(&mut buf) {
+            if buf[..n] == bond.reg.current_group_reg2() {
+                sources.push(from);
+            }
+        }
+        assert_eq!(sources.len(), 2);
+        assert_ne!(sources[0], sources[1]);
+    }
+
     /// A bond in the shape the re-home trigger cares about: uplinks on
     /// 127.0.0.1 (so a socket rebuild really binds), all pinned to `remote`.
     struct RehomeFixture {
