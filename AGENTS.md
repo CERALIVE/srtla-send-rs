@@ -83,17 +83,20 @@ Eight Miri filters, cross-channel/OS lanes, privileged netns prerequisites, stal
 - Arrival-report totals belong to one connection object and are compared only within one srtla_ack_epoch; never present them as goodput.
 - Capability probe keys are frozen; nonzero exit, malformed output or timeout means no support, regardless of error wording.
 - --bind-map stays optional; IP-list bytes stay unchanged; degraded reload retains the last valid mapped pool; an overlapping reload never applies an older or conflicting read over a newer one.
-- For applied mapped additions, start joins at apply time without waiting on new sockets in the forwarding loop; see the parity contract.
+- For plain and mapped additions, start joins at apply time without waiting on new sockets in the forwarding loop; see the parity contract.
 - Stable identity is link_id, not IP or (ip, iface); mapped sockets bind both interface and source IP.
 - Never install policy routes or silently source-filter upstream's unconnected uplink sockets.
 - Each uplink dials the receiver answer in its own family (an IPv4-mapped source is IPv4, in both binders); reloads pin to the bond's address per family; the listener is pinned to one encoder source (released only by an induction after 1 s of silence); the control socket is owner-only. Details: parity contract.
 - Install the signal handlers, then bind the local listener, before reading the IP list or dialing uplinks, and log the address it bound; empty startup waits for SIGHUP, never crash-loops.
-- Refuse zero-valid-IP reload while keeping live links; clean SIGTERM/SIGINT exits 0 within the device's 10 s window, during startup too: a signal the runtime has seen is handled before the next uplink is set up.
+- Refuse SIGHUP with no valid IP or no surviving or opened link; clean SIGTERM/SIGINT exits 0 within the device's 10 s window, during startup too: a signal the runtime has seen is handled before the next uplink is set up.
 - Control frames are padded to at least 32 bytes; DATA is never padded.
 - Only classic/enhanced scheduling; never restore retired experimental modes or selectors.
+- Filter by packet capacity before ranking. Never count a queued retry as in flight or wait for a reply to a blocked registration write. See the parity contract.
+- Keep queue capacity out of carrier elections. Resume blocked initial probes only within the original round.
 - Keep CONN_TIMEOUT = 5 s; CeraUI supplies --conn-timeout-ms 15000. Never bake 15 s into the binary.
 - No bindings directory, npm package or binding tag namespace here; the TypeScript helper lives and is tested in CeraUI.
 - Package is srtla, artifact srtla_<ver>_<arch>.deb; tags match Cargo.toml; release builds stay Bookworm with GLIBC_2.36 ceiling; package modes never follow the caller's umask.
 - Every ci.yml job sets timeout-minutes as a plain integer from 1 to 30.
+- Keep `netns` in the CI summary. Require success for every code job, including jobs abandoned before runner assignment. Run the full gate with `NETNS_REQUIRED=1` against pinned CeraLive SRT and relay builds.
 - The netns gate runs each target in its own systemd user scope; after a failure it kills only that scope (cgroup.kill) and deletes only the empty namespaces and veth pairs the run recorded; a scope an earlier run left in this user's manager makes it refuse to start.
 - Keep telemetry-legacy-producer.json frozen; fixtures, wire and device parity changes require a deliberate versioned decision.

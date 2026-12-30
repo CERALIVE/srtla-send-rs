@@ -38,7 +38,7 @@ pub fn create_test_conn_io_for(source_ip: IpAddr) -> ConnIo {
     socket.set_nonblocking(true).unwrap();
     let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
     ConnIo::unmapped(
-        Arc::new(BatchUdpSocket::new(socket, remote).unwrap()),
+        Arc::new(BatchUdpSocket::new(socket).unwrap()),
         Arc::new(SourceIpBinder),
         remote,
         source_ip,

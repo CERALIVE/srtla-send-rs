@@ -135,7 +135,7 @@
   cannot replay configured rows on a mapped bond; a coherent replacement only
   commits after all required sockets open (ADR-003 §§4.3, 6). Without `--bind-map`,
   SIGHUP is upstream's best-effort reload plus the guard below.
-- An applied mapped reload that keeps a usable uplink in the established group
+- An applied plain or mapped reload that keeps a usable uplink in the established group
   starts that group's REG2 on each new socket at apply time, without waiting
   for a housekeeping refresh or blocking forwarding on writability. Pending
   sends are bounded and apply only to the same map, group and socket. A staged
@@ -147,7 +147,9 @@
 - **IP-list reload (`SIGHUP`)** keeps surviving uplinks' sockets and registrations (no
   re-handshake) and rebuilds the pool in file order. A reload resolving to zero valid
   source IPs is refused with a specific log and the stream keeps running on the
-  existing links (`src/sender/reload.rs`).
+  existing links (`src/sender/reload.rs`). Best-effort staging also refuses a
+  nonempty list when no link survives and no socket opens, before changing the
+  pool or publishing a new disposition (`src/sender/connections.rs`).
 - **Receiver address per family (upstream `5a9ae03`, `208fb98`, `46d3c99`).** The
   receiver name is looked up once for the bond, and each uplink dials the first answer in
   its own address family; an uplink whose family the answers lack is not dialed. A reload
@@ -158,6 +160,13 @@
   REG2 establishes the group without moving the receiver and does not invalidate
   an otherwise current answer. A re-home whose answer lacks a family drops that
   family's uplinks until the next reload, and an answer no uplink can reach is refused.
+  Every send uses `ConnIo.remote`, even if the replacement bind failed and the
+  socket predates the move. Reads remain unconnected.
+  Only after all current addresses disappear and a move is allowed, prefer
+  untried answers within each family. Keep one entry per departed address
+  across missing answers. A registered link or an empty pool clears that
+  history. The minimum interval between lookup claims remains 60 seconds.
+  Reordering alone never triggers a move.
   A failed lookup at startup dials nothing and waits for `SIGHUP` (fork behaviour, no
   crash loop). An IPv4-mapped source (`::ffff:a.b.c.d`) counts as IPv4: it gets an IPv4
   socket bound to the plain address by both the source-IP and the device binder, and
@@ -224,12 +233,26 @@
   `1000..=60000` ms and also settable at runtime via `set_conn_timeout`. The 15 s value
   that matches the receiver's `CONN_TIMEOUT` is **not baked into the binary**; the CeraUI
   package sets it on the command line. Do not change the constant here.
-- **Re-home and stall deselect are upstream defaults, ON.** `--no-rehome` and
+- **Re-home and stall deselect are upstream defaults, ON.** The command line
+  takes precedence over TOML `no_rehome` and `no_stall_deselect`. `--no-rehome` and
   `--no-stall-deselect` are the opt-outs. Neither is a CERALIVE experimental flag; they
   are upstream behavior and are documented by upstream's README sections below.
 - **`-v/--version`** is operator-visible (CeraUI renders it in Settings → Versions).
   Shape: `<version> [(<branch>@<hash>[-dirty])] [srtla_send]`; the parenthetical is
   omitted, not placeholdered, when there is no git context. `src/version.rs`.
+- **Packet admission.** Exclude links without room for the current packet
+  before scoring, including priority overrides. Keep 256 media slots and 32
+  additional control slots. An advancing cumulative ACK retires a tracked
+  retransmission even behind a blocked chunk. Preserve never-offered originals
+  and untracked probes. Do not credit a refused write as in flight.
+  A full queue can redirect a packet, not transfer the Enhanced carrier role,
+  reset its hold or trigger a quality rejoin ramp.
+- **Registration.** A transiently blocked REG1 starts no reply timeout.
+  Retry an unsent initial REG2 with its original probe ID and socket generation
+  before the original deadline. Measure from transmission and grant no REG3.
+  An unsent group join grants no REG3. Retry the affected member on socket
+  readiness, with the existing housekeeping tick as fallback. A successful
+  broadcast recipient does not need another request.
 - **Scheduling modes are upstream's two:** `classic` and `enhanced` (default). No other
   value is accepted, pinned by `mode_accepts_only_the_upstream_value_set`.
 

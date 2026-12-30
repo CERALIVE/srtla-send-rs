@@ -36,6 +36,7 @@ WORKFLOWS: Final = (
 JOBS_BY_WORKFLOW: Final[Mapping[str, tuple[str, ...]]] = {
     "ci.yml": (
         "test",
+        "netns",
         "loom",
         "miri",
         "build-deb",
@@ -48,6 +49,7 @@ JOBS_BY_WORKFLOW: Final[Mapping[str, tuple[str, ...]]] = {
 }
 TOOLCHAIN_BY_JOB: Final[Mapping[str, str]] = {
     "test": "nightly",
+    "netns": "nightly-netns",
     "loom": "nightly-loom",
     "miri": "nightly-miri",
     "build-deb": "nightly",

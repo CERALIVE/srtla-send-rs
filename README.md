@@ -30,6 +30,10 @@ This Rust implementation builds upon several open source projects and ideas:
 
 ### Scheduling Modes
 
+Both modes rank only links that can accept the packet. A link with 256 packets queued cannot take more video, even if it has the highest score. It still has room for up to 32 more control packets. If all queues are full, the sender cannot guarantee delivery.
+
+When all links are weak, Enhanced mode sticks with one link to limit out-of-order video. If its queue fills, another link can carry packets while it drains. A full queue alone does not change the preferred link.
+
 The sender supports two mutually exclusive scheduling modes:
 
 #### Enhanced Mode (Default)
@@ -146,7 +150,7 @@ srtla_send [OPTIONS] SRT_LISTEN_PORT SRTLA_HOST SRTLA_PORT BIND_IPS_FILE
 - `--stall-ack-stale-ms <MS>`: Ceiling in milliseconds on the delivery-proof staleness window. The effective window is 4x the link's smoothed RTT, floored at 1000 ms and capped at this value. A link without an RTT baseline uses this value directly (default 3000). The 50-packet condition waits for the larger of this effective window and 1.5 s.
 - `--conn-timeout-ms <MS>`: Per-link liveness timeout. Silence past this tears the link down and re-registers it (default 5000, clamped to 1000..=60000, also settable at runtime with `set_conn_timeout`). A timed-out link that was registered before makes its first 4 reconnect attempts 1 s apart, so a short modem or tether blip re-registers before SRT's 5 s peer-idle timeout ends the session. After that it retries every 5 s until it registers again.
 - `--no-rehome`: Disable whole-bond re-home (on by default). When every uplink has been down for longer than the all-links-failed window *and* the receiver hostname no longer resolves to the address the bond is pinned to, the sender moves every uplink together to the newly-resolved address in its own address family and re-registers from scratch over the ordinary REG1/REG2/REG3 flow. It is deliberately conservative: a bond with any live uplink is never touched, a merely reordered DNS answer is not a move, a failed lookup is not a move, and at most one migration is attempted per minute. Pass this to keep the old behaviour of staying on the cached address until the process is restarted.
-- `--config <PATH>`: Path to a TOML config file, read once at startup. Each key is the long flag name with underscores (for example `stall_ack_stale_ms = 2000`), and a flag given on the command line wins over the file. The supported keys are `mode`, `no_quality`, `no_stall_deselect`, `stall_min_in_flight`, `stall_ack_stale_ms`, `conn_timeout_ms` and `listen_addr`. An unknown key or a file that fails to parse stops startup.
+- `--config <PATH>`: Path to a TOML config file, read once at startup. Each key is the long flag name with underscores (for example `stall_ack_stale_ms = 2000`), and a flag given on the command line wins over the file. The supported keys are `mode`, `no_quality`, `no_stall_deselect`, `stall_min_in_flight`, `stall_ack_stale_ms`, `conn_timeout_ms`, `no_rehome` and `listen_addr`. An unknown key or a file that fails to parse stops startup.
 - `--control-socket <PATH>`: Unix domain socket path for remote control (e.g., `$XDG_RUNTIME_DIR/srtla.sock`)
 - `--listen-addr <IP>`: Address the local SRT listener binds. The default `::` accepts the encoder on any interface. Use `127.0.0.1` when the encoder runs on the same device. Once an encoder is adopted, packets from any other source are dropped until a new source opens a new SRT session.
 - `--priority-bind <ADDR:PORT>`: UDP sidecar address for encoder keyframe priority hints
@@ -227,7 +231,7 @@ Each `SIGHUP` reads the pair on its own task, so two reloads can overlap. A read
 
 IPv4 and IPv4-mapped spellings of the same address on one interface cannot be installed as separate links. Startup leaves out both colliding rows, `--dry-run` fails, and a live reload refuses the entire replacement without retrying. The same IP on different interfaces is still allowed.
 
-When an applied mapped reload adds uplinks to an established group, each new socket starts joining immediately. A new socket waiting to send does not hold up working uplinks or other additions. Failed and unanswered joins still use the normal registration retry.
+When a plain IP list or mapped reload adds uplinks to an established group, each new socket starts joining immediately. A new socket waiting to send does not hold up working uplinks or other additions. Failed and unanswered joins still use the normal registration retry.
 
 A mapped reload that drops a working uplink first waits, for a few seconds, for a new uplink to join or a kept one to confirm delivery. If neither does, the reload is refused and the previous setup keeps sending; send `SIGHUP` again once the new link answers.
 
@@ -251,7 +255,7 @@ The control dialect is upstream's JSON-RPC 2.0 exactly as documented in [docs/CO
 - The local `SRT_LISTEN_PORT` listener is bound before the IP list is read and before any uplink is dialed, so an encoder that connects immediately after spawn never hits a closed port. The `listening for SRT on <address>` log names the address actually bound, including the port the OS picked for `0`.
 - The `SIGHUP`, `SIGTERM` and `SIGINT` handlers are installed just before that bind, ahead of the IP-list read, the receiver lookup and the uplink dials. A `SIGTERM` or `SIGINT` during those steps exits `0` without waiting for the IP-list read or the receiver lookup to finish; the uplinks' local socket setup does not wait on the network and yields between uplinks, so a signal the runtime has already seen is handled before the next uplink is set up. A `SIGHUP` becomes a reload once startup finishes.
 - A missing, empty, or all-invalid `BIND_IPS_FILE` at startup is not fatal: the sender starts with no uplinks and waits for a `SIGHUP`.
-- A `SIGHUP` reload that resolves to zero valid source IPs is refused with a specific log line and the existing links keep running.
+- If a `SIGHUP` list has no valid source IPs, or the sender can neither keep a listed link nor open a new one, it logs the refusal and keeps the existing links running. A plain list with some usable links still applies.
 - `SIGTERM`/`SIGINT` exit `0` promptly and remove the stats file.
 - Control-plane frames (keepalive, REG1/REG2) are zero-padded to at least 32 bytes so carrier NATs do not drop them. Data is never padded.
 
@@ -264,7 +268,9 @@ Two workflows, both on the pinned nightly:
 
 The package is **`srtla`**, the binary installs at `/usr/bin/srtla_send`, and the artifact is named `srtla_<version>_<arch>.deb` (`srtla_4.3.1_arm64.deb`, `srtla_4.3.1_amd64.deb`). `ci/build-deb.sh` is the single source of truth for that metadata and re-runs the device image builder's fetch glob against the real filename as a self-test. A release tag must be `v<version>` with the version taken from `Cargo.toml`. File modes inside the package do not depend on the caller's umask, as long as it leaves the owner's own permissions (as `022` and `077` do).
 
-Privileged network-namespace tests (`tests/netns_*.rs`, including the duplicate-IP twin-modem scenarios in `tests/netns_twin.rs`) self-skip on ordinary runners and are run locally through `scripts/netns_test_gate.sh`, which runs every `tests/netns_*.rs` target, one test at a time. Each target runs in its own systemd user scope; if it fails or exceeds its time budget, the gate kills that scope and removes the network namespaces and veth pairs the run left behind, and nothing from any other run. It refuses to start while a scope of an earlier run still exists in this user's systemd manager.
+Ordinary test runs can skip privileged network-namespace tests when tools are missing. For code changes, the required `netns` CI job builds the pinned CeraLive relay and SRT library and runs `scripts/netns_test_gate.sh` with `NETNS_REQUIRED=1`. The basic tests use `tcpdump` to check that original data packets reach the receiver on both healthy links.
+
+The gate runs every `tests/netns_*.rs` target, including the duplicate-IP twin-modem scenarios in `tests/netns_twin.rs`, one test at a time. Each target runs in its own systemd user scope; if it fails or exceeds its time budget, the gate kills that scope and removes the network namespaces and veth pairs the run left behind, and nothing from any other run. It refuses to start while a scope of an earlier run still exists in this user's systemd manager.
 The stall-gate fixture lowers `--stall-min-in-flight` to 8 and waits for both links to leave Warming, so the silence pull no longer depends on the dead link reaching the default 32-packet backlog.
 ACKs for retransmitted sequences retain delivery/accounting effects but do not sample RTT, because a sequence ACK cannot identify which copy arrived; a probe samples RTT only when its link has sent that sequence once.
 The wire-loss fixture holds the real SRT caller at 4 Mbps below either 6 Mbps path; each link must clear both its original absolute floor and a share of the bond.
@@ -404,6 +410,8 @@ The core idea is that srtla keeps track of the number of packets in flight (sent
 
 The main improvement in srtla v2 is that it supports multiple _srtla senders_ connecting to a single _srtla receiver_ by establishing _connection groups_. To support this feature, a 2-phase connection registration process is used:
 
+If a socket is temporarily busy during the initial link check, the sender retries the same probe within the original two seconds. It does not wait longer to start.
+
 Normal registration:
 
 - Sender (conn 0): `SRTLA_REG1(sender_id = SRTLA_ID_LEN bytes sender-generated random id)`
@@ -414,11 +422,15 @@ Normal registration:
 - Sender (conn n): `SRTLA_REG2(full_id)`
 - Receiver: `SRTLA_REG3`
 
+If a socket is temporarily full, the sender keeps the registration request instead of waiting for a reply to a packet it could not send. It can resume when the socket becomes writable. Other modems keep working.
+
 ### Implementation Details
 
 - For each IP in `BIND_IPS_FILE`, the sender binds a UDP socket to that source address and sends to `SRTLA_HOST:SRTLA_PORT` with `sendto`. The socket is deliberately left unconnected, so it still accepts replies from a multi-homed receiver that answers from another address, or through a NAT that rewrites the reply source (`src/net/batch_recv.rs`).
 - Incoming SRT UDP packets are read on `SRT_LISTEN_PORT` and forwarded over the currently selected uplink based on the score `window / (in_flight + 1)`.
 - ACKs are applied to all uplinks to reduce in-flight counts; NAKs are attributed to the uplink that originally sent the sequence (tracked), falling back to the receiver uplink if unknown.
+- If an acknowledgement confirms a packet while a repeat is queued, the sender removes the repeat before it can consume more bandwidth. This does not remove an original packet that has never had a send attempt.
+- During an outage, the sender remembers which receiver addresses it has left, even if an address disappears from one lookup and returns later. This only affects which address it chooses when a move is already allowed.
 - **Burst NAK Detection**: The system tracks NAK bursts (multiple NAKs within 1 second) per connection. When quality scoring is enabled, connections with recent NAK bursts (≥5 NAKs in burst, within last 3 seconds) receive an additional 0.7x multiplier (30% reduction) to their quality score, helping avoid connections experiencing packet loss issues.
 - Keepalives are sent when idle, and periodically for RTT measurement; the RTT is smoothed. Window recovery is conservative and time-based when there are no recent NAKs.
 

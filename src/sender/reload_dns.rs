@@ -220,7 +220,8 @@ mod tests {
                 _ => panic!("obsolete DNS must not dial, intent must survive"),
             };
             let target = Receiver::host(pinned.0, port);
-            let staged = stage_best_effort(stage_reload(&plan, fresh, (&target, &binder)));
+            let openings = stage_reload(&plan, fresh, (&target, &binder));
+            let staged = stage_best_effort(&plan, openings).expect("the pinned link survives");
             apply_reload(
                 ReloadPool {
                     connections: &mut connections,
@@ -237,7 +238,7 @@ mod tests {
             match change {
                 BondChange::None => {
                     let new = &conn_io[&connections[2].conn_id];
-                    new.socket.send(b"new uplink").await.unwrap();
+                    new.socket.send(b"new uplink", new.remote).await.unwrap();
                     let mut buf = [0; 32];
                     let (n, from) =
                         tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
@@ -249,11 +250,8 @@ mod tests {
                 }
                 BondChange::Remote | BondChange::Rehome => {
                     for conn in connections.iter().skip(1) {
-                        conn_io[&conn.conn_id]
-                            .socket
-                            .send(b"safe uplink")
-                            .await
-                            .unwrap();
+                        let io = &conn_io[&conn.conn_id];
+                        io.socket.send(b"safe uplink", io.remote).await.unwrap();
                     }
                     let mut buf = [0; 32];
                     let (n, from) =

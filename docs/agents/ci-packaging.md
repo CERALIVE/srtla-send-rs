@@ -4,7 +4,8 @@
 
 Two workflows. Both build on the pinned nightly; neither publishes a binding.
 
-- **`ci.yml`** (push/PR): the gate above, the `loom` and `miri` lanes, upstream's
+- **`ci.yml`** (push/PR): the gate above, the `loom` and `miri` lanes, the required
+  `netns` job against source-built CeraLive SRT and `srtla_rec`, upstream's
   stable/beta/Windows/macOS lanes (they call `cargo +<channel>` explicitly so the pin
   does not shadow them), and a `build-deb` matrix that cross-compiles
   `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` and packages each `.deb`

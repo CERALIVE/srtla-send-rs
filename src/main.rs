@@ -230,6 +230,7 @@ impl Cli {
             stall_min_in_flight,
             stall_ack_stale_ms,
             conn_timeout_ms,
+            no_rehome,
             listen_addr,
         );
     }
@@ -609,6 +610,14 @@ mod tests {
         let mut cli = Cli::from_arg_matches(&matches).unwrap();
         cli.apply_config_file(&matches, toml::from_str(file).unwrap());
         cli
+    }
+
+    #[test]
+    fn rehome_opt_out_respects_command_line_then_file_then_default() {
+        assert!(!parse_with_file(&[], "").no_rehome);
+        assert!(parse_with_file(&[], "no_rehome = true").no_rehome);
+        assert!(!parse_with_file(&[], "no_rehome = false").no_rehome);
+        assert!(parse_with_file(&["--no-rehome"], "no_rehome = false").no_rehome);
     }
 
     #[test]

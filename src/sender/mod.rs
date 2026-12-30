@@ -23,7 +23,6 @@ mod uplink_recv;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 pub(crate) use client_dedup::ClientDedup;
@@ -399,12 +398,8 @@ pub async fn run_sender_with_receiver(
     // nothing to probe, so it stays NotStarted and is restarted once a SIGHUP
     // reload populates the pool (see the queued-changes block in the main loop).
     if !connections.is_empty() {
-        let probes = reg.start_probing(&mut connections, srtla_core::utils::now_ms());
-        for (conn_id, pkt) in probes {
-            if let Some(io) = conn_io.get(&conn_id) {
-                let _ = io.send_control_padded(&pkt).await;
-            }
-        }
+        let now = srtla_core::utils::now_ms();
+        housekeeping::start_probes(&mut connections, &conn_io, &mut reg, now).await;
     }
 
     let (packet_tx, mut packet_rx) = create_uplink_channel();
@@ -414,19 +409,6 @@ pub async fn run_sender_with_receiver(
     // Create instant ACK forwarding channel (sends client addr with packet)
     let (instant_tx, mut instant_rx) =
         tokio::sync::mpsc::unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
-
-    // Wrap local_listener in Arc for sharing
-    let local_listener = Arc::new(local_listener);
-
-    // Spawn instant forwarding task
-    {
-        let local_listener_clone = local_listener.clone();
-        tokio::spawn(async move {
-            while let Some((client_addr, ack_packet)) = instant_rx.recv().await {
-                let _ = local_listener_clone.send_to(&ack_packet, client_addr).await;
-            }
-        });
-    }
 
     let mut local_recv_buf = crate::net::RecvMmsgBuffer::new();
     let mut housekeeping_timer = time::interval_at(
@@ -503,6 +485,11 @@ pub async fn run_sender_with_receiver(
     #[cfg(unix)]
     macro_rules! commit_reload {
         ($plan:expr, $staged:expr, $update:expr) => {{
+            let added: SmallVec<_, 4> = $staged
+                .iter()
+                .flatten()
+                .map(|(conn, _)| conn.conn_id)
+                .collect();
             shared_stats.observe_session_bytes(&connections);
             connections::apply_reload(
                 connections::ReloadPool {
@@ -522,13 +509,15 @@ pub async fn run_sender_with_receiver(
             sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
             // Bootstrap an empty start without restarting established groups.
             if !connections.is_empty() {
-                let probes = reg.start_probing(&mut connections, srtla_core::utils::now_ms());
-                for (conn_id, pkt) in probes {
-                    if let Some(io) = conn_io.get(&conn_id) {
-                        let _ = io.send_control_padded(&pkt).await;
-                    }
-                }
+                let now = srtla_core::utils::now_ms();
+                housekeeping::start_probes(&mut connections, &conn_io, &mut reg, now).await;
             }
+            // Only new sockets join. A staged handoff winner is already registered.
+            reload_join = reload_join::ReloadJoin::start(
+                &added,
+                (&connections, &conn_io),
+                (link_source.adopted_order(), rehome.rehome_count(), &reg),
+            );
         }};
     }
 
@@ -548,25 +537,6 @@ pub async fn run_sender_with_receiver(
                 return Ok(());
             }
         };
-    }
-
-    // Joins every added socket that is not registered yet, including the
-    // replacements that did not win a handoff.
-    #[cfg(unix)]
-    macro_rules! commit_mapped_reload {
-        ($plan:expr, $staged:expr, $update:expr) => {{
-            let added: SmallVec<_, 4> = $staged
-                .iter()
-                .flatten()
-                .map(|(conn, _)| conn.conn_id)
-                .collect();
-            commit_reload!($plan, $staged, Some($update));
-            reload_join = reload_join::ReloadJoin::start(
-                &added,
-                (&connections, &conn_io),
-                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-            );
-        }};
     }
 
     #[cfg(unix)]
@@ -607,7 +577,7 @@ pub async fn run_sender_with_receiver(
                                 }
                             }
                         }
-                        Ok(staged) => commit_mapped_reload!(plan, staged, update),
+                        Ok(staged) => commit_reload!(plan, staged, Some(update)),
                         Err(error) => {
                             warn!("mapped reload refused; retaining live sockets: {error:#}");
                             link_source.admission_failed();
@@ -615,8 +585,9 @@ pub async fn run_sender_with_receiver(
                     }
                 }
                 update => {
-                    let staged = connections::stage_best_effort(staged);
-                    commit_reload!(plan, staged, update);
+                    if let Some(staged) = connections::stage_best_effort(&plan, staged) {
+                        commit_reload!(plan, staged, update);
+                    }
                 }
             }
         }};
@@ -637,7 +608,7 @@ pub async fn run_sender_with_receiver(
                 {
                     check_reload_shutdown!();
                     info!("mapped handoff safe without a new join");
-                    commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                    commit_reload!(waiting.plan, waiting.staged, Some(waiting.update));
                 }
                 let needs_batch_timer = connections.iter().any(|c| c.needs_flush_timer());
                 if needs_batch_timer && !batch_flush_armed {
@@ -649,7 +620,28 @@ pub async fn run_sender_with_receiver(
                     batch_flush_armed = false;
                 }
 
+                let writable = housekeeping::writable_registration(&reg, &conn_io);
                 tokio::select! {
+                    id = writable => {
+                        // A spurious wake must not spin: after one attempt,
+                        // leave any remaining refusal to the existing tick.
+                        housekeeping::retry_write(
+                            id,
+                            &connections,
+                            &conn_io,
+                            &mut reg,
+                            srtla_core::utils::now_ms(),
+                            false,
+                        ).await;
+                    }
+                    // The same owner handles both a writable sibling copy and
+                    // the deferred write, so only one can commit delivery.
+                    ready = local_listener.writable(), if !instant_rx.is_empty() => {
+                        ready?;
+                        if let Ok((addr, packet)) = instant_rx.try_recv() {
+                            client_dedup.retry_ack(&local_listener, &instant_tx, addr, &packet);
+                        }
+                    }
                     res = crate::net::recv_udp_batch(&local_listener, &mut local_recv_buf) => {
                         match res {
                             Ok(count) if count > 0 => {
@@ -965,7 +957,7 @@ pub async fn run_sender_with_receiver(
                 match result {
                     Ok(()) => {
                         info!("mapped handoff confirmed on the current receiver group");
-                        commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                        commit_reload!(waiting.plan, waiting.staged, Some(waiting.update));
                     }
                     Err(error) => {
                         warn!("mapped handoff refused; retaining live sockets: {error:#}");

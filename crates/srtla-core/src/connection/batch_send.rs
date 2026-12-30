@@ -51,6 +51,7 @@ struct QueuedPacket {
     len: u32,
     seq: Option<u32>,
     queue_time_ms: u64,
+    ack_prunable: bool,
 }
 
 /// Contiguous drained batch of datagrams ready for `sendmmsg`.
@@ -206,6 +207,16 @@ impl BatchSender {
         }
     }
 
+    /// A blocked socket may retain at most eight batches of media.
+    pub fn accepts_data(&self) -> bool {
+        self.entries.len() < 8 * BATCH_SEND_SIZE
+    }
+
+    /// Keep one more batch for encoder control when media fills the queue.
+    pub fn accepts_control(&self) -> bool {
+        self.entries.len() < 9 * BATCH_SEND_SIZE
+    }
+
     /// Queue a data packet for batched sending
     ///
     /// Returns true if the queue should be flushed (threshold reached)
@@ -219,9 +230,59 @@ impl BatchSender {
             len,
             seq,
             queue_time_ms: current_time_ms,
+            // The original may arrive before a queued retry reaches the socket.
+            // Duplicate probes also carry the R bit but have no tracked sequence.
+            ack_prunable: seq.is_some() && srtla_protocol::SrtData::is_retransmit(data),
         });
 
         self.entries.len() >= self.regime.batch_size()
+    }
+
+    /// Put the unsent suffix back without admitting or charging it again.
+    pub(super) fn restore(&mut self, mut batch: DrainedBatch, sent: usize, offered: usize) {
+        if sent == batch.len() {
+            self.recycle(batch);
+            return;
+        }
+        for entry in &mut batch.entries[sent..offered] {
+            entry.ack_prunable = true;
+        }
+        if sent != 0 {
+            let bytes = batch.entries[sent].offset;
+            batch.buf.drain(..bytes as usize);
+            batch.entries.drain(..sent);
+            for entry in &mut batch.entries {
+                entry.offset -= bytes;
+            }
+        }
+        self.entries = batch.entries;
+        self.buf = batch.buf;
+    }
+
+    /// A cumulative ACK can retire retries and refused copies, never a fresh original
+    /// that has not reached a send attempt. Compact the byte slab as well.
+    pub(super) fn discard_delivered(&mut self, ack: i32) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut end = 0;
+        self.entries.retain_mut(|entry| {
+            if entry.ack_prunable
+                && let Some(seq) = entry.seq
+                && !crate::seq::seq_after(seq as i32, ack)
+            {
+                return false;
+            }
+            let start = entry.offset as usize;
+            let len = entry.len as usize;
+            if start != end {
+                self.buf.copy_within(start..start + len, end);
+                entry.offset = end as u32;
+            }
+            end += len;
+            true
+        });
+        self.buf.truncate(end);
     }
 
     /// Update the batch regime from the connection's observed bitrate (bps).
@@ -315,6 +376,51 @@ impl BatchSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unoffered_retry_is_not_a_fresh_original_at_sequence_wrap() {
+        let mut sender = BatchSender::new();
+        let mut retry = [0; 16];
+        retry[..4].copy_from_slice(&0x7fff_ffff_u32.to_be_bytes());
+        srtla_protocol::SrtData::set_retransmit(&mut retry);
+        sender.queue_packet(b"next", Some(1), 0);
+        sender.queue_packet(&retry, Some(0x7fff_ffff), 0);
+        sender.queue_packet(b"fresh", Some(0), 0);
+        sender.queue_packet(&retry, None, 0);
+        let batch = sender.drain(15);
+        sender.restore(batch, 0, 1);
+        sender.discard_delivered(0);
+        let remaining = sender.drain(30);
+        let expected: [&[u8]; 3] = [b"next", b"fresh", &retry];
+        assert_eq!(remaining.datagrams().as_slice(), expected);
+    }
+
+    #[test]
+    fn short_writes_and_wrapped_acks_reclaim_only_offered_bytes() {
+        let mut sender = BatchSender::new();
+        for _ in 0..64 {
+            sender.queue_packet(b"sent", Some(0x7fff_fffe), 0);
+            sender.queue_packet(b"old", Some(0x7fff_ffff), 0);
+            sender.queue_packet(b"control", None, 0);
+            sender.queue_packet(b"zero", Some(0), 0);
+            sender.queue_packet(b"next", Some(1), 0);
+            sender.queue_packet(b"fresh", Some(0), 0);
+            let batch = sender.drain(15);
+            sender.restore(batch, 1, 5);
+            sender.discard_delivered(0);
+            assert_eq!(sender.buf, b"controlnextfresh");
+            let batch = sender.drain(30);
+            let expected: [&[u8]; 3] = [b"control", b"next", b"fresh"];
+            assert_eq!(batch.datagrams().as_slice(), expected);
+            sender.restore(batch, 0, 1);
+            sender.discard_delivered(1);
+            assert_eq!(sender.buf, b"controlfresh");
+            let batch = sender.drain(45);
+            sender.restore(batch, 2, 2);
+            assert!(sender.buf.is_empty());
+            assert!(!sender.has_queued_packets());
+        }
+    }
 
     #[test]
     fn test_batch_sender_queue() {

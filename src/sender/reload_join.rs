@@ -1,4 +1,4 @@
-//! First sends for applied mapped additions, polled by the forwarding owner.
+//! First sends for applied uplink additions, polled by the forwarding owner.
 
 use std::future::{Future, pending, poll_fn};
 use std::io;
@@ -56,10 +56,11 @@ impl ReloadJoin {
             .iter()
             .map(|&id| {
                 let socket = io[&id].socket.clone();
+                let remote = io[&id].remote;
                 Attempt {
                     id,
                     generation: socket.generation(),
-                    send: Box::pin(async move { socket.send(&request).await }),
+                    send: Box::pin(async move { socket.send(&request, remote).await }),
                 }
             })
             .collect();

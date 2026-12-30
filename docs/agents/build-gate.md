@@ -25,7 +25,12 @@ Every test build turns `srtla-core`'s copy on through `srtla_send`'s dev-depende
 Most tests run in-process over loopback UDP. The `tests/netns_*.rs` targets are
 privileged supplements (Linux network namespaces, passwordless `sudo`, `srtla_rec`,
 `srt-live-transmit`; the gate also needs a systemd user session on cgroup v2) that self-skip when their dependencies are absent, so an ordinary
-CI run does not prove the privileged topology. Run them only through
+test run does not prove the privileged topology. The blocking `netns` CI job
+preflights the tools (including `iptables`, `python3` and `tcpdump`) and sets
+`NETNS_REQUIRED=1`. The twin scenarios also enforce this flag themselves for
+`iptables` and `python3`, even when invoked without CI preflight.
+Both basic tests require original SRT data in each
+receiver-side capture, not just registration or control packets. Run them only through
 `scripts/netns_test_gate.sh` (90 s per target; `netns_twin` gets 420 s via
 `NETNS_TWIN_TEST_TIMEOUT_SECONDS` because it waits out real sender timers). It runs every
 `tests/netns_*.rs` target, one test at a time: the harness names veth pairs after the

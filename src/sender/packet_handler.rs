@@ -4,8 +4,9 @@ use anyhow::Result;
 use smallvec::SmallVec;
 use srtla_core::connection::{SrtlaConnection, SrtlaIncoming};
 use srtla_core::registration::SrtlaRegistrationManager;
-use srtla_core::selection::select_connection_idx;
+use srtla_core::selection::{PacketKind, select_connection_idx, select_for_packet};
 use srtla_core::seq::srt_ack_last_acked;
+use srtla_protocol::{ControlPacket, SRTLA_TYPE_REG_NGP};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, info, trace, warn};
@@ -289,6 +290,11 @@ pub(crate) async fn handle_uplink_packet_at(
         return;
     }
     if let Some(idx) = connections.iter().position(|c| c.conn_id == packet.conn_id) {
+        // A link can register or leave between housekeeping ticks. Only a
+        // current socket may trigger the decision to start a new group.
+        if ControlPacket::packet_type(&packet.bytes) == Some(SRTLA_TYPE_REG_NGP) {
+            reg.update_active_connections(connections);
+        }
         match super::uplink_recv::process_uplink_packet_at(
             &mut connections[idx],
             reg,
@@ -305,12 +311,16 @@ pub(crate) async fn handle_uplink_packet_at(
                 // Flush the deferred immediate-REG1 effect on this link's socket.
                 if let Some(pkt) = incoming.reg1_send.take()
                     && let Some(io) = conn_io.get(&connections[idx].conn_id)
-                    && let Err(e) = io.send_control_padded(&*pkt).await
                 {
-                    warn!(
-                        "{}: failed to send immediate REG1: {e}",
-                        connections[idx].label
-                    );
+                    super::housekeeping::send_registration(
+                        &connections[idx],
+                        io,
+                        reg,
+                        &*pkt,
+                        srtla_core::registration::DeferredRequest::Start,
+                        true,
+                    )
+                    .await;
                 }
                 // The SRT peer told us how deep its receive buffer is. That is
                 // the deadline every link is judged against, so it belongs on
@@ -402,10 +412,12 @@ fn select_pre_registration_connection(
     connections: &[SrtlaConnection],
     last_selected_idx: Option<usize>,
     now_ms: u64,
+    kind: PacketKind,
 ) -> Option<usize> {
     // Try to reuse the last selected connection if it's still valid
     if let Some(idx) = last_selected_idx
         && let Some(conn) = connections.get(idx)
+        && kind.fits(conn)
         && conn.connected
         && !conn.is_timed_out(now_ms)
     {
@@ -416,7 +428,7 @@ fn select_pre_registration_connection(
     connections
         .iter()
         .enumerate()
-        .find(|(_, c)| !c.is_timed_out(now_ms))
+        .find(|(_, c)| kind.fits(c) && !c.is_timed_out(now_ms))
         .map(|(i, _)| i)
 }
 
@@ -548,9 +560,17 @@ pub async fn handle_srt_datagram(
         note_srt_session_start(isn, connections, last_session_isn);
     }
     let seq = srtla_protocol::SrtData::sequence_number(pkt);
+    let kind = match seq {
+        Some(_) => PacketKind::Media,
+        None => PacketKind::Control,
+    };
     if !registration_complete {
-        let sel_idx =
-            select_pre_registration_connection(connections, *last_selected_idx, packet_time_ms);
+        let sel_idx = select_pre_registration_connection(
+            connections,
+            *last_selected_idx,
+            packet_time_ms,
+            kind,
+        );
         if let Some(sel_idx) = sel_idx {
             forward_via_connection(
                 sel_idx,
@@ -567,21 +587,26 @@ pub async fn handle_srt_datagram(
         return;
     }
 
-    let sel_idx = choose_link(
-        connections,
-        *last_selected_idx,
-        packet_time_ms,
-        config_snap,
-        seq.is_some()
-            && (critical_window.is_critical_now(packet_time_ms)
-                || srtla_protocol::SrtData::is_retransmit(pkt)),
-    );
+    let sel_idx = match kind {
+        PacketKind::Media => choose_link(
+            connections,
+            *last_selected_idx,
+            packet_time_ms,
+            config_snap,
+            critical_window.is_critical_now(packet_time_ms)
+                || srtla_protocol::SrtData::is_retransmit(pkt),
+        ),
+        PacketKind::Control => select_for_packet(
+            connections,
+            *last_selected_idx,
+            packet_time_ms,
+            config_snap,
+            kind,
+        ),
+    };
 
     if let Some(sel_idx) = sel_idx {
-        if let Some(event) = no_link_log.on_forwarded(packet_time_ms) {
-            log_event(event, src);
-        }
-        forward_via_connection(
+        let admitted = forward_via_connection(
             sel_idx,
             pkt,
             seq,
@@ -592,6 +617,12 @@ pub async fn handle_srt_datagram(
             packet_time_ms,
         )
         .await;
+        if !admitted {
+            return;
+        }
+        if let Some(event) = no_link_log.on_forwarded(packet_time_ms) {
+            log_event(event, src);
+        }
         if let Some(probe_seq) = seq {
             send_stall_probes(
                 sel_idx,
@@ -619,9 +650,18 @@ pub async fn forward_via_connection(
     last_selected_idx: &mut Option<usize>,
     seq_tracker: &mut SequenceTracker,
     packet_time_ms: u64,
-) {
-    if sel_idx >= connections.len() {
-        return;
+) -> bool {
+    let Some(target) = connections.get(sel_idx) else {
+        return false;
+    };
+    // A refused retry still belongs to the old carrier. Do not reroute,
+    // count bytes, or change the selection cache until admission succeeds.
+    let room = match seq {
+        Some(_) => target.batch_sender.accepts_data(),
+        None => target.batch_sender.accepts_control(),
+    };
+    if !room {
+        return false;
     }
     if *last_selected_idx != Some(sel_idx) {
         if let Some(prev_idx) = *last_selected_idx {
@@ -689,6 +729,7 @@ pub async fn forward_via_connection(
             flush_connection(conn, io, seq_tracker, "batch flush", packet_time_ms).await;
         }
     }
+    true
 }
 
 /// Duplicate-packet probing on links held out of the rotation (librist-style
@@ -746,47 +787,26 @@ async fn send_stall_probes(
     }
 }
 
-/// Drain a connection's batch queue and transmit it on the link's socket.
-///
-/// The pure `take_batch` half (queue drain + in-flight registration) lives on
-/// `SrtlaConnection`; this is the I/O half. `BatchUdpSocket` stamps its own
-/// `last_sent_ms` once the kernel accepts datagrams.
-///
-/// Errors are not handled here — every caller goes through [`flush_connection`],
-/// which owns the recovery arm.
-async fn send_connection_batch(
+/// Register only accepted datagrams. A full socket leaves its suffix queued
+/// for the next flush; another link never waits on this socket.
+fn send_connection_batch(
     conn: &mut SrtlaConnection,
-    socket: &crate::net::BatchUdpSocket,
+    io: &ConnIo,
     now: u64,
 ) -> Result<(), crate::net::BatchSendError> {
-    let batch = conn.take_batch(now);
+    let batch = conn.batch_sender.drain(now);
     if batch.is_empty() {
         return Ok(());
     }
-    let result = {
+    let (sent, offered) = {
         let bufs = batch.datagrams();
-        crate::net::send_all_datagrams(socket, &bufs).await
+        crate::net::send_all_datagrams(&io.socket, io.remote, &bufs)?
     };
-    conn.recycle_batch(batch);
-    result?;
+    conn.finish_batch(batch, sent, offered);
     Ok(())
 }
 
-/// Flush one link's batch and, if the socket refuses it, put the link into
-/// recovery.
-///
-/// The single place a batch flush may fail. `take_batch` registers the whole
-/// drained batch as in-flight *before* the I/O is attempted, and only
-/// `mark_for_recovery` clears those registrations again — so a flush path that
-/// merely logs its error leaves phantom in-flight packets that quietly crush the
-/// link's score for as long as it stays up. All three flush paths (threshold,
-/// probe, and the periodic timer) funnel through here so none can forget.
-///
-/// The unconfirmed remainder of a partial send is dropped deliberately, not
-/// re-queued: recovery resets the link to `Registering` with a cold window and
-/// an empty queue, so bytes pushed back onto it would be aimed at a path that is
-/// being torn down. SRT's own NAK/retransmit refills the hole over whichever
-/// links are healthy, which is exactly what should carry it.
+/// Hard errors still retire the link and its tracker entries on every path.
 async fn flush_connection(
     conn: &mut SrtlaConnection,
     io: &mut ConnIo,
@@ -794,7 +814,7 @@ async fn flush_connection(
     what: &str,
     now: u64,
 ) {
-    if let Err(e) = send_connection_batch(conn, &io.socket, now).await {
+    if let Err(e) = send_connection_batch(conn, io, now) {
         // ADR-003: on a device-bound socket, `ENODEV`/`ENETUNREACH` says the
         // *binding* is dead, not that this particular send was unlucky —
         // `SO_BINDTODEVICE` froze an ifindex that has stopped describing the
@@ -883,7 +903,7 @@ mod tests {
         socket.set_nonblocking(true).unwrap();
         let remote = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9);
         ConnIo::unmapped(
-            Arc::new(BatchUdpSocket::new(socket, remote).unwrap()),
+            Arc::new(BatchUdpSocket::new(socket).unwrap()),
             Arc::new(SourceIpBinder),
             remote,
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -933,7 +953,7 @@ mod tests {
             let remote: SocketAddr = "[2001:db8::1]:9".parse().unwrap();
             let iface = iface.map(|name| IfaceName::parse(name).expect("fixture interface name"));
             ConnIo {
-                socket: Arc::new(BatchUdpSocket::new(socket, remote).unwrap()),
+                socket: Arc::new(BatchUdpSocket::new(socket).unwrap()),
                 binder: Arc::new(SourceIpBinder),
                 remote,
                 spec: UplinkSpec {
@@ -1133,6 +1153,455 @@ mod tests {
         pkt[..4].copy_from_slice(&seq.to_be_bytes());
         pkt[16..].copy_from_slice(b"payload!");
         pkt
+    }
+
+    async fn check_enhanced_carrier_after_pressure(retry: bool) {
+        let mut links = crate::test_helpers::create_test_connections(2).await;
+        let config = ConfigSnapshot {
+            mode: srtla_core::mode::SchedulingMode::Enhanced,
+            quality_enabled: true,
+            ..ConfigSnapshot::default()
+        };
+        for (link, rtt) in links.iter_mut().zip([900.0, 1000.0]) {
+            link.weak = true;
+            for _ in 0..13 {
+                link.rtt.kalman_rtt.update(rtt);
+            }
+        }
+        let mut last = None;
+        let mut tracker = SequenceTracker::new();
+        let mut pin = ClientPin::new();
+        let mut log = NoLinkLog::default();
+        let critical = srtla_core::priority::CriticalWindow::new();
+        let mut io = ConnIoMap::new();
+        // The test owns the drain so the first link stays full for one choice.
+        for (seq, now, expected) in [
+            (1, 100_000, 0),
+            (257, 100_001, 1),
+            (258, 100_002, 0),
+            (259, 103_000, 0),
+        ] {
+            for link in &mut links {
+                link.note_packet_received(now);
+                link.note_srtla_ack_proof(now);
+            }
+            let mut packet = data_packet(seq);
+            if retry && seq != 1 {
+                srtla_protocol::SrtData::set_retransmit(&mut packet);
+            }
+            handle_srt_datagram(
+                &packet,
+                SocketAddr::from(([127, 0, 0, 1], 9000)),
+                &mut links,
+                &mut io,
+                &mut last,
+                &mut tracker,
+                &mut pin,
+                &mut log,
+                &mut None,
+                true,
+                &config,
+                &critical,
+                now,
+            )
+            .await;
+            assert_eq!(last, Some(expected), "packet {seq}, retry={retry}");
+            assert_eq!(tracker.get(seq, now), Some(links[expected].conn_id));
+            match seq {
+                1 => {
+                    assert!(links[0].is_sole_carrier());
+                    for extra in 2..=256 {
+                        links[0].queue_data_packet(&data_packet(extra), Some(extra), now);
+                    }
+                    assert_eq!(links[0].batch_sender.queued_count(), 256);
+                }
+                257 => {
+                    assert!(links[0].is_sole_carrier());
+                    assert!(!links[1].is_sole_carrier());
+                    assert!(!links[1].is_quality_excluded());
+                    assert_eq!(links[1].rejoin_ramp_multiplier(now), 1.0);
+                    assert_eq!(links[0].in_flight_packets, 0);
+                    for (link, count) in links.iter_mut().zip([256, 1]) {
+                        let drained = link.take_batch(now);
+                        assert_eq!(drained.len(), count);
+                        link.handle_srt_ack(257, now, false);
+                        assert_eq!(link.in_flight_packets, 0);
+                    }
+                }
+                _ => {
+                    assert!(links[0].is_sole_carrier());
+                    assert!(links[1].is_sole_carrier_excluded());
+                    assert_eq!(links[0].sole_carrier_elections(), 0);
+                    assert_eq!(links[1].sole_carrier_elections(), 0);
+                    assert_eq!(links[0].rejoin_ramp_multiplier(now), 1.0);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn enhanced_originals_resume_on_the_incumbent_after_pressure() {
+        check_enhanced_carrier_after_pressure(false).await;
+    }
+
+    #[tokio::test]
+    async fn enhanced_retries_resume_on_the_incumbent_after_pressure() {
+        check_enhanced_carrier_after_pressure(true).await;
+    }
+
+    #[tokio::test]
+    async fn media_capacity_does_not_consume_the_control_reserve() {
+        let mut links = crate::test_helpers::create_test_connections(2).await;
+        let config = ConfigSnapshot::default();
+        let now = srtla_core::utils::now_ms();
+        for link in &mut links {
+            for seq in 0..256 {
+                link.queue_data_packet(&data_packet(seq), Some(seq), now);
+            }
+        }
+        assert_eq!(choose_link(&mut links, None, now, &config, true), None);
+        assert_eq!(
+            select_pre_registration_connection(&links, Some(0), now, PacketKind::Media),
+            None
+        );
+        assert!(select_for_packet(&mut links, None, now, &config, PacketKind::Control).is_some());
+        let drained = links[1].take_batch(now);
+        assert_eq!(drained.len(), 256);
+        for must_land in [false, true] {
+            assert_eq!(
+                choose_link(&mut links, Some(0), now, &config, must_land),
+                Some(1)
+            );
+        }
+        assert_eq!(
+            select_pre_registration_connection(&links, Some(0), now, PacketKind::Media),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn full_link_does_not_own_or_charge_an_unadmitted_retry() {
+        let mut links = crate::test_helpers::create_test_connections(2).await;
+        let mut tracker = SequenceTracker::new();
+        let mut selected = Some(0);
+        let mut io = ConnIoMap::new();
+        tracker.insert(901, links[0].conn_id, 1000);
+        for seq in 0..256 {
+            links[1].queue_data_packet(&data_packet(seq), Some(seq), 1000);
+        }
+        let mut retry = data_packet(901);
+        srtla_protocol::SrtData::set_retransmit(&mut retry);
+        for accepted in [false, true] {
+            if accepted {
+                let drained = links[1].take_batch(1015);
+                assert_eq!(drained.len(), 256);
+            }
+            forward_via_connection(
+                1,
+                &retry,
+                Some(901),
+                &mut links,
+                &mut io,
+                &mut selected,
+                &mut tracker,
+                1016,
+            )
+            .await;
+            let owner = usize::from(accepted);
+            assert_eq!(tracker.get(901, 1016), Some(links[owner].conn_id));
+            assert_eq!(selected, Some(owner));
+            let count = 256 + u64::from(accepted);
+            assert_eq!(links[1].data_packets_queued_total(), count);
+            assert_eq!(links[1].telemetry(1016).bytes_sent_total, count * 24);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_data_queue_reserves_one_bounded_batch_for_control() {
+        let mut links = [create_test_connection().await];
+        for seq in 0..256 {
+            links[0].queue_data_packet(&data_packet(seq), Some(seq), 1000);
+        }
+        let mut io = ConnIoMap::new();
+        let mut tracker = SequenceTracker::new();
+        for byte in 0x80..=0xa0 {
+            forward_via_connection(
+                0,
+                &[byte; 16],
+                None,
+                &mut links,
+                &mut io,
+                &mut None,
+                &mut tracker,
+                1001,
+            )
+            .await;
+        }
+        let batch = links[0].take_batch(1015);
+        assert_eq!(batch.len(), 288);
+        for (byte, (packet, seq, _)) in (0x80..0xa0).zip(batch.iter().skip(256)) {
+            assert_eq!(packet, &[byte; 16]);
+            assert_eq!(seq, None);
+        }
+        assert_eq!(links[0].data_packets_queued_total(), 256);
+        assert_eq!(
+            links[0].telemetry(1015).bytes_sent_total,
+            256 * 24 + 32 * 16
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod jam {
+        use std::net::UdpSocket as Sink;
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        use super::*;
+        use crate::test_helpers::{advance_test_clock, create_test_connections};
+
+        fn received(sink: &Sink) -> Vec<Vec<u8>> {
+            let mut packets = Vec::new();
+            let mut buf = [0; 64];
+            loop {
+                match sink.recv(&mut buf) {
+                    Ok(n) => packets.push(buf[..n].to_vec()),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return packets,
+                    Err(e) => panic!("loopback receive: {e}"),
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_full_high_score_link_cannot_starve_writable_video() {
+            let mut links = create_test_connections(2).await;
+            links[0].link_weight = 10;
+            links[0].window = 60_000;
+            links[1].window = 1_000;
+            let mut io = crate::test_helpers::create_test_conn_io_map(&links);
+            let sink = Sink::bind("127.0.0.1:0").unwrap();
+            sink.set_nonblocking(true).unwrap();
+            io.get_mut(&links[1].conn_id).unwrap().remote = sink.local_addr().unwrap();
+            let full = io[&links[0].conn_id].socket.clone();
+            *full.send_budget.lock().unwrap() = Some(0);
+            let config = ConfigSnapshot {
+                mode: srtla_core::mode::SchedulingMode::Classic,
+                ..ConfigSnapshot::default()
+            };
+            let now = srtla_core::utils::now_ms();
+            let mut last = None;
+            let mut tracker = SequenceTracker::new();
+            let mut pin = ClientPin::new();
+            let mut log = NoLinkLog::default();
+            let critical = srtla_core::priority::CriticalWindow::new();
+            for seq in 1..=258 {
+                handle_srt_datagram(
+                    &data_packet(seq),
+                    SocketAddr::from(([127, 0, 0, 1], 9000)),
+                    &mut links,
+                    &mut io,
+                    &mut last,
+                    &mut tracker,
+                    &mut pin,
+                    &mut log,
+                    &mut None,
+                    true,
+                    &config,
+                    &critical,
+                    now,
+                )
+                .await;
+            }
+            assert!(full.blocked.load(Ordering::Relaxed));
+            assert_eq!(links[0].batch_sender.queued_count(), 256);
+            assert_eq!(links[0].in_flight_packets, 0);
+            advance_test_clock(Duration::from_millis(15)).await;
+            flush_all_batches_at(&mut links, &mut io, &mut tracker, now + 15).await;
+            assert_eq!(received(&sink), [data_packet(257), data_packet(258)]);
+            assert_eq!(last, Some(1));
+            assert_eq!(tracker.get(258, now + 15), Some(links[1].conn_id));
+        }
+
+        #[tokio::test]
+        async fn a_confirmed_retry_behind_a_blocked_chunk_never_returns_to_flight() {
+            let mut links = create_test_connections(2).await;
+            let mut io = crate::test_helpers::create_test_conn_io_map(&links);
+            let sink = Sink::bind("127.0.0.1:0").unwrap();
+            sink.set_nonblocking(true).unwrap();
+            let link = io.get_mut(&links[0].conn_id).unwrap();
+            link.remote = sink.local_addr().unwrap();
+            let socket = link.socket.clone();
+            *socket.send_budget.lock().unwrap() = Some(0);
+            let mut tracker = SequenceTracker::new();
+            let now = srtla_core::utils::now_ms();
+            for seq in 101..=132 {
+                links[0].queue_data_packet(&data_packet(seq), Some(seq), now);
+            }
+            flush_all_batches_at(&mut links, &mut io, &mut tracker, now).await;
+            assert!(socket.blocked.load(Ordering::Relaxed));
+            let mut retry = data_packet(100);
+            srtla_protocol::SrtData::set_retransmit(&mut retry);
+            links[0].queue_data_packet(&retry, Some(100), now + 1);
+            let mut probe = data_packet(99);
+            srtla_protocol::SrtData::set_retransmit(&mut probe);
+            links[0].queue_probe_packet(&probe, 99, now + 1);
+            flush_all_batches_at(&mut links, &mut io, &mut tracker, now + 2).await;
+            assert_eq!(links[0].batch_sender.queued_count(), 34);
+            assert!(received(&sink).is_empty());
+
+            let mut feedback = SrtlaIncoming::default();
+            feedback.ack_numbers.push(101);
+            apply_link_feedback(1, &mut links, &tracker, false, &feedback, now + 3);
+            *socket.send_budget.lock().unwrap() = None;
+            flush_all_batches_at(&mut links, &mut io, &mut tracker, now + 15).await;
+            let packets = received(&sink);
+            let flight = links[0].in_flight_packets;
+            feedback.ack_numbers[0] = 133;
+            apply_link_feedback(1, &mut links, &tracker, false, &feedback, now + 16);
+            assert_eq!(
+                (packets.len(), flight, links[0].in_flight_packets),
+                (33, 32, 0)
+            );
+            let mut expected: Vec<_> = (101..=132).map(data_packet).collect();
+            expected.push(probe);
+            assert_eq!(packets, expected);
+            assert_eq!(links[0].data_packets_queued_total(), 34);
+            assert_eq!(links[0].telemetry(now + 16).bytes_sent_total, 34 * 24);
+        }
+
+        async fn check(jammed: usize, prefix: usize) {
+            let healthy = 1 - jammed;
+            let mut links = create_test_connections(2).await;
+            let mut io = ConnIoMap::new();
+            let sinks = [0, 1].map(|_| Sink::bind("127.0.0.1:0").unwrap());
+            for (link, sink) in links.iter().zip(&sinks) {
+                sink.set_nonblocking(true).unwrap();
+                let peer = sink.local_addr().unwrap();
+                let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+                socket
+                    .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+                    .unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let tx = Arc::new(BatchUdpSocket::new(socket).unwrap());
+                // Prime reactor writability before starting the virtual interval.
+                tx.send(b"warm", peer).await.unwrap();
+                assert_eq!(received(sink), [b"warm".to_vec()]);
+                io.insert(
+                    link.conn_id,
+                    ConnIo::unmapped(tx, Arc::new(SourceIpBinder), peer, link.local_ip),
+                );
+            }
+            let full = io[&links[jammed].conn_id].socket.clone();
+            *full.send_budget.lock().unwrap() = Some(prefix);
+            let mut tracker = SequenceTracker::new();
+            let mut last = None;
+            let now = srtla_core::utils::now_ms();
+            for (idx, seq) in [(jammed, 100), (jammed, 101), (healthy, 102)] {
+                forward_via_connection(
+                    idx,
+                    &data_packet(seq),
+                    Some(seq),
+                    &mut links,
+                    &mut io,
+                    &mut last,
+                    &mut tracker,
+                    now,
+                )
+                .await;
+            }
+
+            // One serial sender, never a second task bypassing a pending flush.
+            // 102 may already have arrived in reverse order. Only 103 is fresh.
+            let old = [data_packet(100).to_vec(), data_packet(101).to_vec()];
+            let (encoder, input) = tokio::sync::oneshot::channel::<[u8; 24]>();
+            let start = tokio::time::Instant::now();
+            {
+                let turn = async {
+                    flush_all_batches_at(&mut links, &mut io, &mut tracker, now).await;
+                    assert!(full.blocked.load(Ordering::Relaxed));
+                    let original = input.await.unwrap();
+                    let config = ConfigSnapshot {
+                        mode: srtla_core::mode::SchedulingMode::Classic,
+                        ..ConfigSnapshot::default()
+                    };
+                    handle_srt_datagram(
+                        &original,
+                        SocketAddr::from(([127, 0, 0, 1], 9000)),
+                        &mut links,
+                        &mut io,
+                        &mut last,
+                        &mut tracker,
+                        &mut ClientPin::new(),
+                        &mut NoLinkLog::default(),
+                        &mut None,
+                        true,
+                        &config,
+                        &srtla_core::priority::CriticalWindow::new(),
+                        now,
+                    )
+                    .await;
+                    assert_eq!(tokio::time::Instant::now(), start);
+                    assert!(links.iter().any(|link| link.needs_flush_timer()));
+                    let deadline = now + 15;
+                    tokio::time::sleep_until(start + Duration::from_millis(15)).await;
+                    flush_all_batches_at(&mut links, &mut io, &mut tracker, deadline).await;
+                };
+                let mut turn = std::pin::pin!(turn);
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(turn.as_mut().poll(&mut cx).is_pending());
+                assert!(full.blocked.load(Ordering::Relaxed), "fault not reached");
+                assert_eq!(received(&sinks[jammed]), old[..prefix]);
+                encoder.send(data_packet(103)).unwrap();
+                assert!(turn.as_mut().poll(&mut cx).is_pending());
+                advance_test_clock(Duration::from_millis(15)).await;
+                assert_eq!(start.elapsed(), Duration::from_millis(15));
+                let finished = turn.as_mut().poll(&mut cx).is_ready();
+                assert_eq!(*full.send_budget.lock().unwrap(), Some(0));
+                assert!(received(&sinks[jammed]).is_empty());
+                assert_eq!(
+                    received(&sinks[healthy]),
+                    [data_packet(102).to_vec(), data_packet(103).to_vec()],
+                    "healthy socket missed fresh original 103 by +15 ms"
+                );
+                assert!(finished, "sender still waiting on writability");
+            }
+            assert!(links[jammed].connected);
+            let blocked = &links[jammed];
+            assert_eq!(blocked.in_flight_packets, prefix as i32);
+            assert_eq!(blocked.batch_sender.queued_count(), 2 - prefix as i32);
+            assert_eq!(blocked.data_packets_queued_total(), 2);
+            assert_eq!(blocked.telemetry(now + 15).bytes_sent_total, 48);
+            assert_eq!(tracker.get(103, now + 15), Some(links[healthy].conn_id));
+            *full.send_budget.lock().unwrap() = None;
+            advance_test_clock(Duration::from_millis(15)).await;
+            flush_all_batches_at(&mut links, &mut io, &mut tracker, now + 30).await;
+            assert_eq!(received(&sinks[jammed]), old[prefix..]);
+            assert!(received(&sinks[healthy]).is_empty());
+            assert_eq!(links[jammed].in_flight_packets, 2);
+            assert_eq!(links[jammed].batch_sender.queued_count(), 0);
+            assert_eq!(links[jammed].data_packets_queued_total(), 2);
+            assert_eq!(links[jammed].telemetry(now + 30).bytes_sent_total, 48);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn full_first() {
+            check(0, 0).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn full_last() {
+            check(1, 0).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn short_then_full() {
+            check(0, 1).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn short_then_full_last() {
+            check(1, 1).await;
+        }
     }
 
     /// A packet waiting on a quieter link was routed before the packets that

@@ -80,37 +80,27 @@ impl std::error::Error for BatchSendError {
     }
 }
 
-/// Send every datagram to the link's peer, chunking into `sendmmsg` syscalls.
-///
-/// This is the I/O half of a batch flush: the pure [`srtla_core::connection::BatchSender`]
-/// drains the queue, and this transmits the bytes. `sendmmsg` may accept fewer
-/// datagrams than offered (a short send once the socket buffer fills), so it
-/// loops until the whole batch is away. A no-progress send (`Ok(0)`) is treated
-/// as an error so the link is retried rather than livelocked.
-///
-/// On failure the error carries how many datagrams were confirmed sent first,
-/// so the caller never has to claim a whole batch was delivered when only a
-/// prefix of it was.
-pub async fn send_all_datagrams(
+/// Return the accepted and offered prefix lengths without waiting for room.
+/// Only a positive write can advance the loop. The next timer handles a stall.
+pub fn send_all_datagrams(
     socket: &BatchUdpSocket,
+    peer: std::net::SocketAddr,
     bufs: &[&[u8]],
-) -> Result<(), BatchSendError> {
+) -> Result<(usize, usize), BatchSendError> {
     let total = bufs.len();
     let mut sent = 0;
     while sent < total {
-        let take = (total - sent).min(BATCH_SEND_SIZE);
-        match socket.send_batch(&bufs[sent..sent + take]).await {
-            Ok(0) => {
-                return Err(BatchSendError {
-                    sent,
-                    total,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "sendmmsg accepted no datagrams",
-                    ),
-                });
-            }
+        let limit = if cfg!(target_os = "linux") {
+            BATCH_SEND_SIZE
+        } else {
+            1
+        };
+        let offered = total.min(sent + limit);
+        match socket.try_send_batch(&bufs[sent..offered], peer) {
+            Ok(0) => return Ok((sent, offered)),
             Ok(n) => sent += n,
+            Err(e) if buffer_full(&e) => return Ok((sent, offered)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok((sent, sent)),
             Err(e) => {
                 return Err(BatchSendError {
                     sent,
@@ -120,5 +110,21 @@ pub async fn send_all_datagrams(
             }
         }
     }
-    Ok(())
+    Ok((sent, sent))
+}
+
+pub(crate) fn buffer_full(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOBUFS) {
+        return true;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(10055) {
+        // WSAENOBUFS
+        return true;
+    }
+    false
 }

@@ -16,6 +16,14 @@
 //! window, in-flight, RTT) still runs on every copy, because each copy is also
 //! proof that its own uplink is alive.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+use smallvec::SmallVec;
+use tokio::net::UdpSocket;
+
+use super::packet_handler::InstantForwarder;
+
 /// How long a forwarded ACK suppresses byte-identical copies.
 ///
 /// A byte-identical ACK is always a copy (full ACKs also carry a unique ACK
@@ -140,8 +148,7 @@ impl<const N: usize, const M: usize> Ring<N, M> {
     }
 
     #[inline]
-    fn should_forward(&mut self, packet: &[u8], now_ms: u64) -> bool {
-        let hash = hash_packet(packet);
+    fn contains(&self, hash: u64, now_ms: u64) -> bool {
         let mask = M - 1;
 
         let mut b = (hash as usize) & mask;
@@ -149,11 +156,23 @@ impl<const N: usize, const M: usize> Ring<N, M> {
             let slot = self.index[b] as usize;
             let e = self.entries[slot];
             if e.hash == hash && now_ms.saturating_sub(e.at_ms) < self.window_ms {
-                return false;
+                return true;
             }
             b = (b + 1) & mask;
         }
+        false
+    }
 
+    fn should_forward(&mut self, packet: &[u8], now_ms: u64) -> bool {
+        let hash = hash_packet(packet);
+        if self.contains(hash, now_ms) {
+            return false;
+        }
+        self.record(hash, now_ms);
+        true
+    }
+
+    fn record(&mut self, hash: u64, now_ms: u64) {
         let slot = self.next;
         let old = self.entries[slot];
         if old.hash != 0 {
@@ -166,13 +185,15 @@ impl<const N: usize, const M: usize> Ring<N, M> {
         };
         self.insert_into_index(hash, slot as u16);
         self.next = (slot + 1) & (N - 1);
-        true
     }
 }
 
 /// Recently forwarded ACK and NAK packets, shared by every uplink of the bond.
 pub struct ClientDedup {
     acks: Ring<ACK_RING_SIZE, ACK_INDEX_SIZE>,
+    // One entry per queued fallback. A sibling may deliver first, even if
+    // the queue stays blocked longer than the normal deduplication window.
+    pending: HashMap<(SocketAddr, u64), bool>,
     naks: Ring<NAK_RING_SIZE, NAK_INDEX_SIZE>,
 }
 
@@ -186,12 +207,60 @@ impl ClientDedup {
     pub fn new() -> Self {
         Self {
             acks: Ring::new(ACK_DEDUP_WINDOW_MS),
+            pending: HashMap::new(),
             naks: Ring::new(NAK_DEDUP_WINDOW_MS),
+        }
+    }
+
+    pub(super) fn forward_ack(
+        &mut self,
+        listener: &UdpSocket,
+        queue: &InstantForwarder,
+        addr: SocketAddr,
+        packet: &[u8],
+        now: u64,
+    ) {
+        let hash = hash_packet(packet);
+        if self.acks.contains(hash, now) {
+            return;
+        }
+        let key = (addr, hash);
+        match listener.try_send_to(packet, addr) {
+            Ok(_) => {
+                self.acks.record(hash, now);
+                if let Some(delivered) = self.pending.get_mut(&key) {
+                    *delivered = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if self.pending.len() < ACK_RING_SIZE
+                    && !self.pending.contains_key(&key)
+                    && queue
+                        .send((addr, SmallVec::from_slice_copy(packet)))
+                        .is_ok()
+                {
+                    self.pending.insert(key, false);
+                }
+            }
+            Err(e) => tracing::debug!(%e, "could not forward encoder ACK"),
+        }
+    }
+
+    pub(crate) fn retry_ack(
+        &mut self,
+        listener: &UdpSocket,
+        queue: &InstantForwarder,
+        addr: SocketAddr,
+        packet: &[u8],
+    ) {
+        if self.pending.remove(&(addr, hash_packet(packet))) == Some(false) {
+            self.forward_ack(listener, queue, addr, packet, srtla_core::utils::now_ms());
         }
     }
 
     /// Whether this SRT ACK should be forwarded to the client. Records it as
     /// forwarded when it is, so the caller must forward on `true`.
+    #[cfg(test)]
     pub fn should_forward_ack(&mut self, packet: &[u8], now_ms: u64) -> bool {
         self.acks.should_forward(packet, now_ms)
     }

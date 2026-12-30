@@ -83,7 +83,10 @@ pub async fn apply_connection_changes(
         None
     };
     let receiver = Receiver::host(receiver_host, receiver_port);
-    let staged = stage_best_effort(stage_reload(&plan, fresh, (&receiver, binder)));
+    let openings = stage_reload(&plan, fresh, (&receiver, binder));
+    let Some(staged) = stage_best_effort(&plan, openings) else {
+        return;
+    };
     apply_reload(
         ReloadPool {
             connections,
@@ -216,9 +219,10 @@ pub(super) fn stage_reload<'a>(
 }
 
 pub(super) fn stage_best_effort(
+    plan: &ReloadPlan,
     staged: impl Iterator<Item = Result<Option<OpenedUplink>>>,
-) -> StagedUplinks {
-    staged
+) -> Option<StagedUplinks> {
+    let staged: StagedUplinks = staged
         .map(|result| match result {
             Ok(opened) => opened,
             Err(error) => {
@@ -226,7 +230,16 @@ pub(super) fn stage_best_effort(
                 None
             }
         })
-        .collect()
+        .collect();
+    // A survivor needs no opening. Only an explicit empty request may clear the pool.
+    if !plan.desired.is_empty()
+        && plan.claimed.iter().all(Option::is_none)
+        && staged.iter().all(Option::is_none)
+    {
+        warn!("refusing reload: no usable uplinks; keeping current connections");
+        return None;
+    }
+    Some(staged)
 }
 
 pub(super) fn apply_reload(pool: ReloadPool<'_>, plan: ReloadPlan, staged: StagedUplinks) {
@@ -463,7 +476,7 @@ fn connect_uplink(
         .map_err(|fault| anyhow::anyhow!("egress unavailable ({})", fault.as_str()))?;
     let link_binder = link_binder_for(spec, binder);
 
-    let socket = open_bound_socket(&mut egress, link_binder.as_ref(), spec.ip, remote)?;
+    let socket = open_bound_socket(&mut egress, link_binder.as_ref(), spec.ip)?;
 
     let conn_id = rand::rng().next_u64();
     let label = spec.label(&receiver.label_host(remote), receiver.port());
@@ -484,7 +497,6 @@ fn open_bound_socket(
     egress: &mut EgressLifecycle,
     binder: &dyn UplinkBinder,
     ip: IpAddr,
-    remote: SocketAddr,
 ) -> Result<Arc<BatchUdpSocket>> {
     let sock = create_uplink_socket(ip)?;
     #[cfg(target_os = "linux")]
@@ -504,7 +516,7 @@ fn open_bound_socket(
     } else {
         None
     };
-    let socket = Arc::new(BatchUdpSocket::new(sock, remote)?);
+    let socket = Arc::new(BatchUdpSocket::new(sock)?);
     #[cfg(target_os = "linux")]
     if let Some(((dev, inode), local)) = observed {
         let generation = socket.generation();
@@ -608,12 +620,7 @@ pub(super) fn rebuild_uplink_socket(
         .map_err(|fault| anyhow::anyhow!("egress unavailable ({})", fault.as_str()))?;
     io.route_health = observe_route_for(&io.spec);
 
-    io.socket = open_bound_socket(
-        &mut replacement,
-        io.binder.as_ref(),
-        conn.local_ip,
-        io.remote,
-    )?;
+    io.socket = open_bound_socket(&mut replacement, io.binder.as_ref(), conn.local_ip)?;
     io.egress = replacement;
 
     conn.reset_for_reconnect(now);
@@ -738,6 +745,9 @@ fn spawn_receiver_dns_drift_check(receiver_host: &str, cached: SocketAddr, now: 
         }
     });
 }
+
+#[cfg(test)]
+mod reload_refusal;
 
 #[cfg(test)]
 mod tests {
@@ -1160,7 +1170,7 @@ mod tests {
         let entry = &io[&connections[0].conn_id];
         let local = entry.socket.get_ref().local_addr().unwrap();
         assert!(local.is_ipv4(), "bound as {local}");
-        entry.socket.send(b"hello").await.unwrap();
+        entry.socket.send(b"hello", entry.remote).await.unwrap();
         let mut buf = [0u8; 16];
         let (n, from) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -1197,7 +1207,7 @@ mod tests {
         egress
             .resolve_for_bind(&crate::net::egress::SystemIfaceResolver)
             .unwrap();
-        open_bound_socket(&mut egress, binder.as_ref(), ip, remote).unwrap();
+        open_bound_socket(&mut egress, binder.as_ref(), ip).unwrap();
         assert!(egress.observation_sample().is_none());
     }
 
@@ -1292,7 +1302,7 @@ mod tests {
             let mut egress = EgressLifecycle::for_spec(spec.iface.as_ref());
             egress.resolve_for_bind(&PreviousIndex(old_index)).unwrap();
             egress.set_birth_map(19);
-            let socket = open_bound_socket(&mut egress, binder.as_ref(), ip, remote).unwrap();
+            let socket = open_bound_socket(&mut egress, binder.as_ref(), ip).unwrap();
             let generation = socket.generation();
             let old_receipt = egress.observation_sample().unwrap();
             let key = egress.proc_key().unwrap();

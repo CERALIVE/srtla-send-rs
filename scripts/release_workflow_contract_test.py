@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import unittest
 from pathlib import Path
 from typing import Final
@@ -36,6 +37,27 @@ MIRI_FILTERS: Final = (
 
 
 class ReleaseWorkflowContractTests(unittest.TestCase):
+    def test_ci_summary_requires_completed_code_jobs(self) -> None:
+        summary = yaml.safe_load(CI.read_text(encoding="utf-8"))["jobs"]["ci-summary"]
+        for code, dependency, expected in (
+            ("true", "success", 0),
+            ("false", "skipped", 0),
+            ("true", "skipped", 1),
+            ("true", "failure", 1),
+            ("true", "cancelled", 1),
+            ("true", "abandoned", 1),
+            ("false", "abandoned", 1),
+        ):
+            with self.subTest(code=code, dependency=dependency):
+                result = subprocess.run(
+                    ["bash", "-c", summary["steps"][-1]["run"]],
+                    env={"CODE": code, "RESULTS": f"success {dependency}"},
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
     def test_release_debs_build_against_bookworm_glibc(self) -> None:
         with RELEASE.open(encoding="utf-8") as workflow_file:
             workflow = yaml.safe_load(workflow_file)
@@ -252,6 +274,22 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertEqual(len(all_features), 1)
         self.assertTrue(all_features[0].has_arguments("--workspace"))
         self.assertTrue(all_features[0].is_bounded)
+
+    def test_ci_requires_the_complete_netns_gate(self) -> None:
+        workflow = load_workflow(CI)
+        self.assertIn("netns", workflow.job("ci-summary").needs)
+        job = workflow.job("netns")
+        self.assertEqual(job.needs, frozenset(("changes",)))
+        self.assertEqual(job.condition, "needs.changes.outputs.code == 'true'")
+        self.assertEqual(
+            [
+                (step.environment_value("NETNS_REQUIRED"), command.arguments)
+                for step in job.steps
+                for command in step.commands
+                if command.executable == "bash"
+            ],
+            [("1", ("scripts/netns_test_gate.sh",))],
+        )
 
     def test_every_ci_job_is_time_limited(self) -> None:
         # Without a limit a hung step holds the run for GitHub's 360 minutes.

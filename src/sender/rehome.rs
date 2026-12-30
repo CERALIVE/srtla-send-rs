@@ -76,6 +76,9 @@ pub struct RehomeGate {
     /// When we last spent a probe slot. `None` = never, so the first dead bond
     /// gets its lookup immediately.
     last_probe_ms: Option<u64>,
+    /// Departed receivers, oldest first. A fresh answer may list one again
+    /// while the bond is still down.
+    tried: ResolvedAddrs,
     /// Completed migrations. Log-only telemetry: [`crate::stats::StatsSnapshot`]
     /// is a published JSON/Prometheus contract and this counter is not worth
     /// widening it for.
@@ -88,6 +91,7 @@ impl RehomeGate {
             enabled,
             resolver: Arc::new(DnsResolver),
             last_probe_ms: None,
+            tried: ResolvedAddrs::new(),
             rehomes: 0,
         }
     }
@@ -95,6 +99,10 @@ impl RehomeGate {
     #[cfg(any(unix, test, feature = "test-internals"))]
     pub fn rehome_count(&self) -> u64 {
         self.rehomes
+    }
+
+    pub(super) fn clear_outage(&mut self) {
+        self.tried.clear();
     }
 
     /// Claim this tick's probe slot, or report that the rate limit (or the
@@ -145,7 +153,7 @@ impl RehomeGate {
             return false;
         }
 
-        let Some(fresh) = self
+        let Some(mut fresh) = self
             .resolver
             .resolve(receiver_host.to_string(), pinned.port())
             .await
@@ -183,6 +191,14 @@ impl RehomeGate {
             answers.join(", ")
         );
 
+        // Only rank answers after the whole-bond drift and family gates pass.
+        // A missing answer can return later in the same outage. Keep one
+        // entry per departed address until registration or an empty pool,
+        // moving revisited addresses to the back of the retry order.
+        self.tried.retain(|addr| !current.contains(addr));
+        fresh.sort_by_key(|addr| self.tried.iter().position(|previous| previous == addr));
+        self.tried.extend(current);
+
         rehome_bond(
             connections,
             conn_io,
@@ -208,6 +224,7 @@ impl RehomeGate {
             enabled,
             resolver,
             last_probe_ms: None,
+            tried: ResolvedAddrs::new(),
             rehomes: 0,
         }
     }
@@ -292,12 +309,7 @@ async fn rehome_bond(
     // everything else back to pre-REG1, including the probing state machine.
     // Re-probing then picks the REG1 target by RTT just like a fresh start.
     reg.reset_for_rehome();
-    let probes = reg.start_probing(connections, now);
-    for (conn_id, pkt) in probes {
-        if let Some(io) = conn_io.get(&conn_id) {
-            let _ = io.send_control_padded(&pkt).await;
-        }
-    }
+    super::housekeeping::start_probes(connections, conn_io, reg, now).await;
 }
 
 #[cfg(test)]
@@ -353,6 +365,84 @@ mod tests {
             remotes.sort();
             remotes.dedup();
             remotes
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_rebind_sends_probes_control_and_data_only_to_the_new_receiver() {
+        use std::time::Duration;
+
+        use srtla_protocol::{MIN_CONTROL_PKT_LEN, SRTLA_TYPE_REG2, SRTLA_TYPE_REG2_LEN};
+
+        struct Refuse;
+        impl crate::net::UplinkBinder for Refuse {
+            fn bind(&self, _: &socket2::Socket, _: IpAddr) -> anyhow::Result<()> {
+                anyhow::bail!("replacement unavailable")
+            }
+        }
+
+        let old = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        old.set_nonblocking(true).unwrap();
+        let new = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = old.local_addr().unwrap();
+        let target = new.local_addr().unwrap();
+        let mut bond = Bond::new(addr).await;
+        let removed = bond.connections.pop().unwrap();
+        bond.conn_io.remove(&removed.conn_id);
+        let id = bond.connections[0].conn_id;
+        let io = bond.conn_io.get_mut(&id).unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let source = socket.local_addr().unwrap();
+        io.socket = Arc::new(crate::net::BatchUdpSocket::new(socket.into()).unwrap());
+        io.binder = Arc::new(Refuse);
+        let generation = io.socket.generation();
+        let (tx, _rx) = create_uplink_channel();
+        rehome_bond(
+            &mut bond.connections,
+            &mut bond.conn_io,
+            &mut bond.reg,
+            &mut bond.seq_tracker,
+            &mut bond.reader_handles,
+            &tx,
+            &[target],
+            now_ms(),
+        )
+        .await;
+        let io = &bond.conn_io[&id];
+        assert_eq!(io.remote, target);
+        assert_eq!(io.socket.generation(), generation);
+        io.send_control_padded(&[7, 8]).await.unwrap();
+        let data = [0; 16];
+        bond.connections[0].queue_data_packet(&data, Some(0), now_ms());
+        crate::sender::flush_all_batches(
+            &mut bond.connections,
+            &mut bond.conn_io,
+            &mut bond.seq_tracker,
+        )
+        .await;
+
+        assert_eq!(
+            old.recv(&mut [0; 1500]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let mut control = [0; MIN_CONTROL_PKT_LEN];
+        control[..2].copy_from_slice(&[7, 8]);
+        for index in 0..3 {
+            let mut buf = [0; 1500];
+            let (n, from) = tokio::time::timeout(Duration::from_secs(2), new.recv_from(&mut buf))
+                .await
+                .expect("missing datagram after failed rebind")
+                .unwrap();
+            assert_eq!(from, source);
+            match index {
+                0 => {
+                    assert_eq!(n, SRTLA_TYPE_REG2_LEN);
+                    assert_eq!(buf[..2], SRTLA_TYPE_REG2.to_be_bytes());
+                }
+                1 => assert_eq!(&buf[..n], control.as_slice()),
+                _ => assert_eq!(&buf[..n], data.as_slice()),
+            }
         }
     }
 
@@ -431,6 +521,70 @@ mod tests {
 
         assert!(!run_try_rehome(&mut bond, &mut gate, now_ms()).await);
         assert_eq!(bond.remotes(), vec![old]);
+        assert_eq!(gate.rehome_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn permitted_moves_prefer_an_untried_receiver_before_returning_to_a_failed_one() {
+        let (a, b, c) = (addr(1), addr(2), addr(3));
+        let mut bond = Bond::new(a).await;
+        let resolver = StubResolver::new(vec![Some(vec![b, c]), Some(vec![a, c])]);
+        let mut gate = RehomeGate::with_resolver(true, resolver.clone());
+
+        assert!(run_try_rehome(&mut bond, &mut gate, 61_000).await);
+        assert_eq!(bond.remotes(), vec![b]);
+        assert!(!run_try_rehome(&mut bond, &mut gate, 120_999).await);
+        assert_eq!(resolver.calls(), 1);
+        assert!(run_try_rehome(&mut bond, &mut gate, 121_000).await);
+        assert_eq!(bond.remotes(), vec![c]);
+        assert_eq!(bond.connections.len(), 2);
+        assert_eq!(gate.rehome_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_receiver_missing_for_one_lookup_cannot_restart_the_outage_cycle() {
+        let (a, b, c, d) = (addr(1), addr(2), addr(3), addr(4));
+        let mut bond = Bond::new(a).await;
+        let resolver = StubResolver::new(vec![
+            Some(vec![b, d]),
+            Some(vec![c, d]),
+            Some(vec![a, d]),
+            Some(vec![b, d]),
+        ]);
+        let mut gate = RehomeGate::with_resolver(true, resolver.clone());
+        for (attempt, expected) in [(1, b), (2, c), (3, d)] {
+            let now = attempt * REHOME_MIN_INTERVAL_MS;
+            assert!(run_try_rehome(&mut bond, &mut gate, now).await);
+            assert_eq!(bond.remotes(), vec![expected], "move {attempt}");
+            assert_eq!(bond.connections.len(), 2);
+            assert!(!run_try_rehome(&mut bond, &mut gate, now + 59_999).await);
+            assert_eq!(resolver.calls(), attempt as usize);
+        }
+        assert!(!run_try_rehome(&mut bond, &mut gate, 240_000).await);
+        assert_eq!(resolver.calls(), 4);
+        assert_eq!(gate.rehome_count(), 3);
+        assert_eq!(bond.remotes(), vec![d]);
+    }
+
+    #[tokio::test]
+    async fn reordered_answers_cannot_split_waiting_links_between_two_receivers() {
+        let (a, b) = (addr(1), addr(2));
+        let mut bond = Bond::new(a).await;
+        let resolver = StubResolver::new(vec![Some(vec![b, a]), Some(vec![a, b])]);
+        let mut gate = RehomeGate::with_resolver(true, resolver.clone());
+        let generations = |bond: &Bond| {
+            bond.connections
+                .iter()
+                .map(|c| bond.conn_io[&c.conn_id].socket.generation())
+                .collect::<Vec<_>>()
+        };
+        let before = generations(&bond);
+        for now in [61_000, 121_000] {
+            assert!(!run_try_rehome(&mut bond, &mut gate, now).await);
+            assert_eq!(bond.remotes(), vec![a]);
+            assert_eq!(generations(&bond), before);
+        }
+        assert_eq!(resolver.calls(), 2);
         assert_eq!(gate.rehome_count(), 0);
     }
 

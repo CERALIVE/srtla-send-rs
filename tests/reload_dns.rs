@@ -7,6 +7,8 @@ mod additions;
 mod fixture;
 #[path = "reload_dns/handoff.rs"]
 mod handoff;
+#[path = "reload_dns/reload_refusal.rs"]
+mod reload_refusal;
 
 use std::fs;
 use std::time::Duration;

@@ -152,6 +152,86 @@ jobs:
       - name: Run supply-chain checks (advisories + sources)
         run: cargo deny check advisories sources
 
+  netns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: "srtla-send-${{ runner.os }}-${{ runner.arch }}-nightly-netns-${{ hashFiles('rust-toolchain.toml') }}"
+          key: "source-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rustfmt.toml', 'build.rs', 'src/**/*.rs', 'crates/**/*.rs', 'tests/**/*.rs') }}"
+          add-job-id-key: false
+          cache-targets: true
+          cache-bin: false
+          cache-on-failure: false
+
+      - name: Prepare network tools and a systemd user session
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libssl-dev pkg-config iproute2 iptables python3 tcpdump dbus-user-session
+          sudo modprobe sch_netem || {
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: CERALIVE/srt
+          ref: d487b13365205b6cd5da9d9b50868c323e255b7c
+          path: .netns/srt
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: CERALIVE/srtla
+          ref: 1672d65907be355331339b6ed5efde2bd4d4419a
+          submodules: true
+          path: .netns/srtla
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: irlserver/spdlog
+          ref: 4a5fdcb0b16f54139f3cd77d59660298e63ed58c
+          path: .netns/spdlog
+          persist-credentials: false
+
+      - name: Build CeraLive SRT and relay from source
+        run: |
+          cmake -S .netns/srt -B .netns/srt-build -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_INSTALL_LIBDIR=lib -DENABLE_APPS=ON -DENABLE_SHARED=ON -DENABLE_STATIC=OFF
+          cmake --build .netns/srt-build --parallel 2
+          sudo cmake --install .netns/srt-build
+          sudo ldconfig
+          cmake -S .netns/srtla -B .netns/relay-build -DSRTLA_BUILD_TESTS=OFF \
+            -DFETCHCONTENT_SOURCE_DIR_SPDLOG="$PWD/.netns/spdlog"
+          cmake --build .netns/relay-build --target srtla_rec --parallel 2
+          sudo install -m 0755 .netns/relay-build/srtla_rec /usr/local/bin/
+          test "$(pkg-config --variable=prefix srt)" = /usr/local
+          ldd /usr/local/bin/srt-live-transmit | grep -F '=> /usr/local/lib/libsrt'
+          sha256sum /usr/local/bin/{srtla_rec,srt-live-transmit} /usr/local/lib/libsrt.so
+
+      - name: Run every network namespace target
+        env:
+          NETNS_REQUIRED: "1"
+        run: |
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for tool in ip tc ss iptables python3 tcpdump srtla_rec srt-live-transmit; do
+            command -v "$tool" || { echo "Missing $tool"; exit 1; }
+          done
+          # Keep cold compilation outside the gate's per-target runtime budgets.
+          cargo test --locked --all-features --test 'netns_*' --no-run
+          bash scripts/netns_test_gate.sh
+
   loom:
     name: Loom model (subscription manager)
     runs-on: ubuntu-latest
@@ -461,14 +541,14 @@ jobs:
 
   # The one check a branch-protection rule can require. It runs on every event,
   # including a docs-only pull request where every gate above skipped, and goes
-  # red whenever a dependency failed or was cancelled. A SKIPPED dependency is a
-  # pass — that is the whole point of the gating above.
+  # red whenever a dependency failed, was cancelled or skipped on a code change.
   ci-summary:
     name: CI summary
     if: always()
     needs:
       - changes
       - test
+      - netns
       - loom
       - miri
       - build-deb
@@ -479,15 +559,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Fail if any dependency failed or was cancelled
+      - name: Require success except for documentation skips
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          CODE: ${{ needs.changes.outputs.code }}
         run: |
           set -euo pipefail
           echo "dependency results: ${RESULTS}"
           for result in ${RESULTS}; do
             case "${result}" in
-              failure|cancelled)
+              success) ;;
+              skipped)
+                if [[ "$CODE" != false ]]; then
+                  echo "::error::a required code job was skipped"
+                  exit 1
+                fi
+                ;;
+              *)
                 echo "::error::a required job reported '${result}'"
                 exit 1
                 ;;

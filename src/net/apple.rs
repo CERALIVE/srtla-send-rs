@@ -81,7 +81,10 @@ impl AppleInterfaceBinder {
 
 impl UplinkBinder for AppleInterfaceBinder {
     fn bind(&self, sock: &Socket, ip: IpAddr) -> Result<()> {
-        let ifname = match self.overrides.get(&ip) {
+        let explicit_interface = self.overrides.get(&ip);
+        // An IPv4-mapped source gets an IPv4 socket (see `create_uplink_socket`).
+        let ip = ip.to_canonical();
+        let ifname = match explicit_interface {
             Some(name) => name.clone(),
             None => interface_name_for_ip(ip)
                 .with_context(|| format!("no interface carries uplink address {ip}"))?,
@@ -307,6 +310,30 @@ mod tests {
 
         let local = sock.local_addr().unwrap().as_socket().unwrap();
         assert_eq!(local.ip(), ip);
+    }
+
+    #[test]
+    fn mapped_source_uses_ipv4_but_keeps_the_written_override_key() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let interface = interface_name_for_ip(ip).unwrap();
+        for binder in [
+            AppleInterfaceBinder::new(),
+            AppleInterfaceBinder::new()
+                .with_interface(ip, "nosuchif0")
+                .with_interface(mapped, interface),
+        ] {
+            let socket = crate::net::create_uplink_socket(mapped).unwrap();
+            binder.bind(&socket, mapped).unwrap();
+            assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().ip(), ip);
+        }
+        let socket = crate::net::create_uplink_socket(mapped).unwrap();
+        assert!(
+            AppleInterfaceBinder::new()
+                .with_interface(mapped, "nosuchif0")
+                .bind(&socket, mapped)
+                .is_err()
+        );
     }
 
     #[test]

@@ -440,11 +440,11 @@ impl SrtlaConnection {
     /// Update this link's quality-exclusion flag, arming the rejoin ramp on
     /// the falling edge.
     #[inline]
-    pub(crate) fn set_quality_excluded(&mut self, excluded: bool, now_ms: u64, ramp_ms: u64) {
-        if self.quality_excluded && !excluded {
+    pub(crate) fn set_policy_excluded(&mut self, excluded: bool, now_ms: u64, ramp_ms: u64) {
+        if self.policy_excluded && !excluded {
             self.arm_rejoin_ramp(now_ms, ramp_ms, false);
         }
-        self.quality_excluded = excluded;
+        self.policy_excluded = excluded;
     }
 
     /// Whether this link is considered late enough to be held off unique
@@ -483,6 +483,7 @@ impl SrtlaConnection {
     /// back before it elapses.
     pub(crate) fn clear_quality_gate_state(&mut self) {
         self.quality_excluded = false;
+        self.policy_excluded = false;
         self.sole_carrier = false;
         self.sole_carrier_excluded = false;
         self.sole_carrier_since_ms = 0;

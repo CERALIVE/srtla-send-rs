@@ -105,7 +105,7 @@ async fn the_first_successful_rebind_registers_on_its_new_socket() {
         conn.connected = false;
         let socket = create_uplink_socket(ip).unwrap();
         binder.bind(&socket, ip).unwrap();
-        let socket = Arc::new(BatchUdpSocket::new(socket, remote).unwrap());
+        let socket = Arc::new(BatchUdpSocket::new(socket).unwrap());
         bond.conn_io.insert(
             conn.conn_id,
             ConnIo::unmapped(socket, binder.clone(), remote, ip),
