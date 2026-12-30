@@ -149,15 +149,15 @@ pub async fn handle_housekeeping(
         rehome.clear_outage();
     }
 
-    // Retry only the members whose last join never left the socket. A
+    // Retry only probes and joins that never left their sockets. A
     // blocked group start is already retried by the normal driver below.
-    let joins: SmallVec<_, 4> = reg
+    let unsent: SmallVec<_, 4> = reg
         .deferred_writes()
         .iter()
-        .filter(|write| matches!(write.request, DeferredRequest::Join))
+        .filter(|write| !matches!(write.request, DeferredRequest::Start))
         .map(|write| write.conn_id)
         .collect();
-    for id in joins {
+    for id in unsent {
         retry_write(id, connections, conn_io, reg, current_ms, true).await;
     }
 
@@ -266,9 +266,10 @@ pub(super) async fn start_probes(
     reg: &mut SrtlaRegistrationManager,
     now: u64,
 ) {
-    for (id, packet) in reg.start_probing(connections, now) {
+    let probes = reg.start_probing(connections, now);
+    for (conn, (id, packet)) in connections.iter().zip(probes) {
         if let Some(link) = io.get(&id) {
-            let _ = link.send_control_padded(&packet).await;
+            send_registration(conn, link, reg, &packet, DeferredRequest::Probe, true).await;
         }
     }
 }
@@ -347,6 +348,12 @@ pub(super) async fn retry_write(
         return;
     }
     let packet = match write.request {
+        DeferredRequest::Probe => {
+            let Some(probe) = reg.resume_probe(id, now) else {
+                return;
+            };
+            probe
+        }
         DeferredRequest::Start => {
             if reg.selected_conn_id() != Some(id) || connections.iter().any(|c| c.connected) {
                 return;
@@ -544,6 +551,44 @@ mod tests {
             "the all-failed timeout must fire once a full {GLOBAL_TIMEOUT_MS}ms has elapsed since \
              failure"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unsent_probe_cannot_win_or_outlive_the_original_round() {
+        use std::sync::atomic::Ordering;
+
+        use srtla_protocol::SRTLA_TYPE_REG2;
+
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut bond = RehomeFixture::new(receiver.local_addr().unwrap()).await;
+        let (a, b) = (bond.connections[0].conn_id, bond.connections[1].conn_id);
+        let io = &bond.conn_io;
+        let reg = &mut bond.reg;
+        let links = &mut bond.connections;
+        for conn in &mut *links {
+            conn.connected = false;
+        }
+        let socket = &io[&b].socket;
+        socket
+            .refuse_control_once
+            .store(SRTLA_TYPE_REG2, Ordering::Relaxed);
+        start_probes(links, io, reg, 100).await;
+        let mut buf = [0; 1500];
+        let (_, from) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(from, io[&a].socket.get_ref().local_addr().unwrap());
+        assert_eq!(reg.deferred_writes().len(), 1);
+        reg.handle_probe_response(b, 101);
+        assert!(reg.check_probing_complete(2100));
+        assert_eq!(reg.selected_conn_id(), Some(a));
+        assert!(reg.deferred_writes().is_empty());
+        retry_write(b, links, io, reg, 2101, false).await;
+        assert_eq!(
+            receiver.recv_from(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!reg.is_awaiting_reg3(b));
     }
 
     #[cfg(target_os = "linux")]

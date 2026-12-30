@@ -1,5 +1,5 @@
 use smallvec::SmallVec;
-use srtla_protocol::{SRTLA_ID_LEN, SRTLA_TYPE_REG2_LEN};
+use srtla_protocol::{RegPacket, SRTLA_ID_LEN, SRTLA_TYPE_REG2_LEN};
 use tracing::{info, warn};
 
 use super::SrtlaRegistrationManager;
@@ -16,7 +16,7 @@ pub(super) enum ProbingState {
 #[derive(Debug, Clone)]
 pub(super) struct ProbeResult {
     pub conn_id: u64,
-    pub probe_sent_ms: u64,
+    pub probe_sent_ms: Option<u64>,
     pub rtt_ms: Option<u64>,
 }
 
@@ -46,7 +46,7 @@ impl SrtlaRegistrationManager {
             probes.push((conn.conn_id, pkt));
             self.probe_results.push(ProbeResult {
                 conn_id: conn.conn_id,
-                probe_sent_ms: now,
+                probe_sent_ms: Some(now),
                 rtt_ms: None,
             });
         }
@@ -66,6 +66,19 @@ impl SrtlaRegistrationManager {
         probes
     }
 
+    /// Resume the same probe without starting a join or extending the round.
+    pub fn resume_probe(&mut self, id: u64, now: u64) -> Option<[u8; SRTLA_TYPE_REG2_LEN]> {
+        if !self.is_probing() || now >= self.pending_timeout_at_ms {
+            return None;
+        }
+        let probe = self.probe_results.iter_mut().find(|p| p.conn_id == id)?;
+        if probe.probe_sent_ms.is_some() || probe.rtt_ms.is_some() {
+            return None;
+        }
+        probe.probe_sent_ms = Some(now);
+        Some(RegPacket::reg2(&self.probe_id))
+    }
+
     pub fn handle_probe_response(&mut self, conn_id: u64, now: u64) {
         if self.probing_state != ProbingState::WaitingForProbes {
             return;
@@ -73,8 +86,9 @@ impl SrtlaRegistrationManager {
 
         if let Some(result) = self.probe_results.iter_mut().find(|r| r.conn_id == conn_id)
             && result.rtt_ms.is_none()
+            && let Some(sent) = result.probe_sent_ms
         {
-            let rtt = now.saturating_sub(result.probe_sent_ms);
+            let rtt = now.saturating_sub(sent);
             result.rtt_ms = Some(rtt);
             info!(
                 "Probe response from connection {:x} (RTT: {}ms)",
@@ -129,6 +143,8 @@ impl SrtlaRegistrationManager {
                 self.reg1_next_send_at_ms = now;
             }
 
+            self.deferred
+                .retain(|write| !matches!(write.request, super::DeferredRequest::Probe));
             self.probing_state = ProbingState::Complete;
             self.pending_timeout_at_ms = 0;
             return true;
@@ -157,7 +173,7 @@ impl SrtlaRegistrationManager {
     pub fn simulate_probe_result(&mut self, conn_id: u64, rtt_ms: u64, now: u64) {
         self.probe_results.push(ProbeResult {
             conn_id,
-            probe_sent_ms: now.saturating_sub(rtt_ms),
+            probe_sent_ms: Some(now.saturating_sub(rtt_ms)),
             rtt_ms: Some(rtt_ms),
         });
     }

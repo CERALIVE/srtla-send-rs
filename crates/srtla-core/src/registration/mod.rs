@@ -47,6 +47,7 @@ pub struct RegDriverSends {
 /// An unsent request is not a grant to accept a reply.
 #[derive(Clone, Copy)]
 pub enum DeferredRequest {
+    Probe,
     Start,
     Join,
 }
@@ -202,6 +203,12 @@ impl SrtlaRegistrationManager {
     pub fn defer_write(&mut self, write: DeferredWrite) {
         let id = write.conn_id;
         match write.request {
+            DeferredRequest::Probe => {
+                let Some(probe) = self.probe_results.iter_mut().find(|p| p.conn_id == id) else {
+                    return;
+                };
+                probe.probe_sent_ms = None;
+            }
             DeferredRequest::Start => {
                 if self.pending_reg2_conn != Some(id) {
                     return;
