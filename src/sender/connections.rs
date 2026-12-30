@@ -1207,7 +1207,7 @@ mod tests {
         egress
             .resolve_for_bind(&crate::net::egress::SystemIfaceResolver)
             .unwrap();
-        open_bound_socket(&mut egress, binder.as_ref(), ip, remote).unwrap();
+        open_bound_socket(&mut egress, binder.as_ref(), ip).unwrap();
         assert!(egress.observation_sample().is_none());
     }
 
@@ -1302,7 +1302,7 @@ mod tests {
             let mut egress = EgressLifecycle::for_spec(spec.iface.as_ref());
             egress.resolve_for_bind(&PreviousIndex(old_index)).unwrap();
             egress.set_birth_map(19);
-            let socket = open_bound_socket(&mut egress, binder.as_ref(), ip, remote).unwrap();
+            let socket = open_bound_socket(&mut egress, binder.as_ref(), ip).unwrap();
             let generation = socket.generation();
             let old_receipt = egress.observation_sample().unwrap();
             let key = egress.proc_key().unwrap();
