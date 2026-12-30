@@ -211,6 +211,11 @@ impl BatchSender {
         self.entries.len() < 8 * BATCH_SEND_SIZE
     }
 
+    /// Keep one more batch for encoder control when media fills the queue.
+    pub fn accepts_control(&self) -> bool {
+        self.entries.len() < 9 * BATCH_SEND_SIZE
+    }
+
     /// Queue a data packet for batched sending
     ///
     /// Returns true if the queue should be flushed (threshold reached)

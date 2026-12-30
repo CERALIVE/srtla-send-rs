@@ -634,7 +634,11 @@ pub async fn forward_via_connection(
     };
     // A refused retry still belongs to the old carrier. Do not reroute,
     // count bytes, or change the selection cache until admission succeeds.
-    if seq.is_some() && !target.batch_sender.accepts_data() {
+    let room = match seq {
+        Some(_) => target.batch_sender.accepts_data(),
+        None => target.batch_sender.accepts_control(),
+    };
+    if !room {
         return false;
     }
     if *last_selected_idx != Some(sel_idx) {
