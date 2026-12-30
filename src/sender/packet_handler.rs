@@ -1226,6 +1226,56 @@ mod tests {
             }
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn a_full_high_score_link_cannot_starve_writable_video() {
+            let mut links = create_test_connections(2).await;
+            links[0].link_weight = 10;
+            links[0].window = 60_000;
+            links[1].window = 1_000;
+            let mut io = crate::test_helpers::create_test_conn_io_map(&links);
+            let sink = Sink::bind("127.0.0.1:0").unwrap();
+            sink.set_nonblocking(true).unwrap();
+            io.get_mut(&links[1].conn_id).unwrap().remote = sink.local_addr().unwrap();
+            let full = io[&links[0].conn_id].socket.clone();
+            *full.send_budget.lock().unwrap() = Some(0);
+            let config = ConfigSnapshot {
+                mode: srtla_core::mode::SchedulingMode::Classic,
+                ..ConfigSnapshot::default()
+            };
+            let now = srtla_core::utils::now_ms();
+            let mut last = None;
+            let mut tracker = SequenceTracker::new();
+            let mut pin = ClientPin::new();
+            let mut log = NoLinkLog::default();
+            let critical = srtla_core::priority::CriticalWindow::new();
+            for seq in 1..=258 {
+                handle_srt_datagram(
+                    &data_packet(seq),
+                    SocketAddr::from(([127, 0, 0, 1], 9000)),
+                    &mut links,
+                    &mut io,
+                    &mut last,
+                    &mut tracker,
+                    &mut pin,
+                    &mut log,
+                    &mut None,
+                    true,
+                    &config,
+                    &critical,
+                    now,
+                )
+                .await;
+            }
+            assert!(full.blocked.load(Ordering::Relaxed));
+            assert_eq!(links[0].batch_sender.queued_count(), 256);
+            assert_eq!(links[0].in_flight_packets, 0);
+            advance_test_clock(Duration::from_millis(15)).await;
+            flush_all_batches_at(&mut links, &mut io, &mut tracker, now + 15).await;
+            assert_eq!(received(&sink), [data_packet(257), data_packet(258)]);
+            assert_eq!(last, Some(1));
+            assert_eq!(tracker.get(258, now + 15), Some(links[1].conn_id));
+        }
+
         async fn check(jammed: usize, prefix: usize) {
             let healthy = 1 - jammed;
             let mut links = create_test_connections(2).await;
