@@ -245,7 +245,11 @@
   additional control slots. An advancing cumulative ACK retires a tracked
   retransmission even behind a blocked chunk. Preserve never-offered originals
   and untracked probes. Do not credit a refused write as in flight.
+  A full queue can redirect a packet, not transfer the Enhanced carrier role,
+  reset its hold or trigger a quality rejoin ramp.
 - **Registration.** A transiently blocked REG1 starts no reply timeout.
+  Retry an unsent initial REG2 with its original probe ID and socket generation
+  before the original deadline. Measure from transmission and grant no REG3.
   An unsent group join grants no REG3. Retry the affected member on socket
   readiness, with the existing housekeeping tick as fallback. A successful
   broadcast recipient does not need another request.

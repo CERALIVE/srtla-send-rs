@@ -32,6 +32,8 @@ This Rust implementation builds upon several open source projects and ideas:
 
 Both modes rank only links that can accept the packet. A link with 256 packets queued cannot take more video, even if it has the highest score. It still has room for up to 32 more control packets. If all queues are full, the sender cannot guarantee delivery.
 
+When all links are weak, Enhanced mode sticks with one link to limit out-of-order video. If its queue fills, another link can carry packets while it drains. A full queue alone does not change the preferred link.
+
 The sender supports two mutually exclusive scheduling modes:
 
 #### Enhanced Mode (Default)
@@ -407,6 +409,8 @@ The core idea is that srtla keeps track of the number of packets in flight (sent
 ### srtla v2 Improvements
 
 The main improvement in srtla v2 is that it supports multiple _srtla senders_ connecting to a single _srtla receiver_ by establishing _connection groups_. To support this feature, a 2-phase connection registration process is used:
+
+If a socket is temporarily busy during the initial link check, the sender retries the same probe within the original two seconds. It does not wait longer to start.
 
 Normal registration:
 

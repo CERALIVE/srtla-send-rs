@@ -369,7 +369,9 @@ pub(super) fn select_for_packet(
                 && (lift_stall || !c.stall_gated)
         };
         let healthy = |c: &SrtlaConnection| available(c) && !c.weak && !c.loss_degraded;
-        any_unconstrained = conns.iter().any(|c| healthy(c) && !in_flight_cap_exceeded(c));
+        any_unconstrained = conns
+            .iter()
+            .any(|c| healthy(c) && !in_flight_cap_exceeded(c));
         sole_carrier = if conns.iter().any(healthy) {
             None
         } else {
