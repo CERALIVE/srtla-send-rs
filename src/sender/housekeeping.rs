@@ -610,7 +610,10 @@ mod tests {
         {
             // The socket is writable, but the same readiness must not spin.
             let writable = socket.get_ref().writable();
-            tokio::time::timeout(limit, writable).await.unwrap().unwrap();
+            tokio::time::timeout(limit, writable)
+                .await
+                .unwrap()
+                .unwrap();
             let mut ready = std::pin::pin!(writable_registration(&bond.reg, &bond.conn_io));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(ready.as_mut().poll(&mut cx).is_pending());
