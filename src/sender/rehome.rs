@@ -546,6 +546,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_receiver_missing_for_one_lookup_cannot_restart_the_outage_cycle() {
+        let (a, b, c, d) = (addr(1), addr(2), addr(3), addr(4));
+        let mut bond = Bond::new(a).await;
+        let resolver = StubResolver::new(vec![
+            Some(vec![b, d]),
+            Some(vec![c, d]),
+            Some(vec![a, d]),
+            Some(vec![b, d]),
+        ]);
+        let mut gate = RehomeGate::with_resolver(true, resolver.clone());
+        for (attempt, expected) in [(1, b), (2, c), (3, d)] {
+            let now = attempt * REHOME_MIN_INTERVAL_MS;
+            assert!(run_try_rehome(&mut bond, &mut gate, now).await);
+            assert_eq!(bond.remotes(), vec![expected], "move {attempt}");
+            assert_eq!(bond.connections.len(), 2);
+            assert!(!run_try_rehome(&mut bond, &mut gate, now + 59_999).await);
+            assert_eq!(resolver.calls(), attempt as usize);
+        }
+        assert!(!run_try_rehome(&mut bond, &mut gate, 240_000).await);
+        assert_eq!(resolver.calls(), 4);
+        assert_eq!(gate.rehome_count(), 3);
+        assert_eq!(bond.remotes(), vec![d]);
+    }
+
+    #[tokio::test]
     async fn reordered_answers_cannot_split_waiting_links_between_two_receivers() {
         let (a, b) = (addr(1), addr(2));
         let mut bond = Bond::new(a).await;
