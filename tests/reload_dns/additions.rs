@@ -18,12 +18,26 @@ fn first_join_preceding_log(f: &Fixture) -> String {
 
 #[test]
 fn applied_mapped_addition_joins_live_group_before_housekeeping_retry() {
-    let mut f = Fixture::start(true, IPV4, Some("incumbent"));
+    check_live_addition(true);
+}
+
+#[test]
+fn applied_plain_addition_joins_live_group_before_housekeeping_retry() {
+    check_live_addition(false);
+}
+
+fn check_live_addition(mapped: bool) {
+    let mut f = Fixture::start(mapped, IPV4, mapped.then_some("incumbent"));
     let (old, group) = f.register_group();
     let incumbent_epoch = f.stats()["links"][0]["srtla_ack_epoch"].clone();
     f.data(1001, old);
 
-    f.write_map("127.0.0.1\n127.0.0.2\n", 2, &["incumbent", "added"]);
+    let ips = "127.0.0.1\n127.0.0.2\n";
+    if mapped {
+        f.write_map(ips, 2, &["incumbent", "added"]);
+    } else {
+        f.write_ips(ips);
+    }
     f.hup();
     let (first, new) = f.recv_from(Duration::from_secs(8), |packet, peer| {
         if peer == old {
@@ -60,9 +74,14 @@ fn applied_mapped_addition_joins_live_group_before_housekeeping_retry() {
         "reload must not send duplicate join requests"
     );
     assert_eq!(joined["links"][0]["srtla_ack_epoch"], incumbent_epoch);
-    assert_eq!(joined["links"][1]["link_id"], "added");
     assert_eq!(joined["links"][1]["connected"], true);
-    assert_eq!(joined["bind_map_status"]["state"], "active");
+    if mapped {
+        assert_eq!(joined["links"][1]["link_id"], "added");
+        assert_eq!(joined["bind_map_status"]["state"], "active");
+    } else {
+        assert!(joined["links"][1].get("link_id").is_none());
+        assert_eq!(joined["bind_map_status"]["state"], "absent");
+    }
     eprintln!("RPC active_links=2, added link accepted REG3; incumbent epoch unchanged");
     f.shutdown();
     assert!(!f.path("stats").exists());
