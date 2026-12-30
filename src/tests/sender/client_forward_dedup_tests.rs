@@ -139,6 +139,11 @@ mod tests {
                 .unwrap();
             assert_eq!(&buf[..n], expected);
         }
+        assert_eq!(
+            bond.instant_rx.len(),
+            1,
+            "fallback must still be queued when sibling delivery is observed"
+        );
     }
 
     #[tokio::test]
