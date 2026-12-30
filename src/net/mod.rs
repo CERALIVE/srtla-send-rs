@@ -93,13 +93,14 @@ impl std::error::Error for BatchSendError {
 /// prefix of it was.
 pub async fn send_all_datagrams(
     socket: &BatchUdpSocket,
+    peer: std::net::SocketAddr,
     bufs: &[&[u8]],
 ) -> Result<(), BatchSendError> {
     let total = bufs.len();
     let mut sent = 0;
     while sent < total {
         let take = (total - sent).min(BATCH_SEND_SIZE);
-        match socket.send_batch(&bufs[sent..sent + take]).await {
+        match socket.send_batch(&bufs[sent..sent + take], peer).await {
             Ok(0) => {
                 return Err(BatchSendError {
                     sent,

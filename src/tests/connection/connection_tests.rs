@@ -27,7 +27,7 @@ mod tests {
             .unwrap();
         socket.set_nonblocking(true).unwrap();
         ConnIo::unmapped(
-            Arc::new(BatchUdpSocket::new(socket, remote).unwrap()),
+            Arc::new(BatchUdpSocket::new(socket).unwrap()),
             Arc::new(SourceIpBinder),
             remote,
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),

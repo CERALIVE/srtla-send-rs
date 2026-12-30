@@ -756,7 +756,7 @@ async fn send_stall_probes(
 /// which owns the recovery arm.
 async fn send_connection_batch(
     conn: &mut SrtlaConnection,
-    socket: &crate::net::BatchUdpSocket,
+    io: &ConnIo,
     now: u64,
 ) -> Result<(), crate::net::BatchSendError> {
     let batch = conn.take_batch(now);
@@ -765,7 +765,7 @@ async fn send_connection_batch(
     }
     let result = {
         let bufs = batch.datagrams();
-        crate::net::send_all_datagrams(socket, &bufs).await
+        crate::net::send_all_datagrams(&io.socket, io.remote, &bufs).await
     };
     conn.recycle_batch(batch);
     result?;
@@ -794,7 +794,7 @@ async fn flush_connection(
     what: &str,
     now: u64,
 ) {
-    if let Err(e) = send_connection_batch(conn, &io.socket, now).await {
+    if let Err(e) = send_connection_batch(conn, io, now).await {
         // ADR-003: on a device-bound socket, `ENODEV`/`ENETUNREACH` says the
         // *binding* is dead, not that this particular send was unlucky —
         // `SO_BINDTODEVICE` froze an ifindex that has stopped describing the
@@ -883,7 +883,7 @@ mod tests {
         socket.set_nonblocking(true).unwrap();
         let remote = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9);
         ConnIo::unmapped(
-            Arc::new(BatchUdpSocket::new(socket, remote).unwrap()),
+            Arc::new(BatchUdpSocket::new(socket).unwrap()),
             Arc::new(SourceIpBinder),
             remote,
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -933,7 +933,7 @@ mod tests {
             let remote: SocketAddr = "[2001:db8::1]:9".parse().unwrap();
             let iface = iface.map(|name| IfaceName::parse(name).expect("fixture interface name"));
             ConnIo {
-                socket: Arc::new(BatchUdpSocket::new(socket, remote).unwrap()),
+                socket: Arc::new(BatchUdpSocket::new(socket).unwrap()),
                 binder: Arc::new(SourceIpBinder),
                 remote,
                 spec: UplinkSpec {

@@ -160,6 +160,8 @@
   REG2 establishes the group without moving the receiver and does not invalidate
   an otherwise current answer. A re-home whose answer lacks a family drops that
   family's uplinks until the next reload, and an answer no uplink can reach is refused.
+  Every send uses `ConnIo.remote`, even if the replacement bind failed and the
+  socket predates the move. Reads remain unconnected.
   A failed lookup at startup dials nothing and waits for `SIGHUP` (fork behaviour, no
   crash loop). An IPv4-mapped source (`::ffff:a.b.c.d`) counts as IPv4: it gets an IPv4
   socket bound to the plain address by both the source-IP and the device binder, and

@@ -80,7 +80,6 @@ mod unix_impl {
     /// from any source. See [`BatchUdpSocket::new`].
     pub struct BatchUdpSocket {
         inner: UdpSocket,
-        peer: SockAddr,
         generation: u64,
         /// Monotonic `now_ms()` of the last confirmed kernel send on this
         /// socket (`0` = nothing sent yet). Owned by the socket so callers
@@ -89,7 +88,7 @@ mod unix_impl {
     }
 
     impl BatchUdpSocket {
-        /// Create a new BatchUdpSocket from a socket2::Socket, sending to `peer`.
+        /// Create a new BatchUdpSocket without caching a destination.
         ///
         /// The socket must already be bound and set to non-blocking mode, and
         /// must **not** be connected. A connected UDP socket makes the kernel
@@ -100,10 +99,9 @@ mod unix_impl {
         /// binds its source address and then uses `sendto`/`recvfrom` for the
         /// same reason, so accepting any source is also the interoperable
         /// behavior.
-        pub fn new(socket: Socket, peer: SocketAddr) -> std::io::Result<Self> {
+        pub fn new(socket: Socket) -> std::io::Result<Self> {
             Ok(Self {
                 inner: UdpSocket::from_std(socket.into())?,
-                peer: peer.into(),
                 generation: super::next_socket_generation(),
                 last_sent_ms: AtomicU64::new(0),
             })
@@ -174,11 +172,12 @@ mod unix_impl {
         }
 
         /// Send data to the peer asynchronously.
-        pub async fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
+        pub async fn send(&self, buf: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
+            let peer = SockAddr::from(peer);
             let n = self
                 .inner
                 .async_io(Interest::WRITABLE, || {
-                    SockRef::from(&self.inner).send_to(buf, &self.peer)
+                    SockRef::from(&self.inner).send_to(buf, &peer)
                 })
                 .await?;
             self.record_sent();
@@ -189,9 +188,9 @@ mod unix_impl {
         ///
         /// Returns WouldBlock if the socket is not ready.
         #[allow(dead_code)]
-        pub fn try_send(&self, buf: &[u8]) -> std::io::Result<usize> {
+        pub fn try_send(&self, buf: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
             self.inner.try_io(Interest::WRITABLE, || {
-                SockRef::from(&self.inner).send_to(buf, &self.peer)
+                SockRef::from(&self.inner).send_to(buf, &peer.into())
             })
         }
 
@@ -201,7 +200,7 @@ mod unix_impl {
         /// fewer than requested: `sendmmsg` reports a short send rather than
         /// blocking once the socket buffer fills. The caller must resend the
         /// remainder (see `BatchSender::flush`).
-        pub async fn send_batch(&self, bufs: &[&[u8]]) -> std::io::Result<usize> {
+        pub async fn send_batch(&self, bufs: &[&[u8]], peer: SocketAddr) -> std::io::Result<usize> {
             if bufs.is_empty() {
                 return Ok(0);
             }
@@ -209,7 +208,7 @@ mod unix_impl {
                 // `async_io` waits for writability and retries on `WouldBlock`.
                 match self
                     .inner
-                    .async_io(Interest::WRITABLE, || self.try_send_batch(bufs))
+                    .async_io(Interest::WRITABLE, || self.try_send_batch(bufs, peer))
                     .await
                 {
                     // A signal can interrupt the syscall before any datagram is
@@ -228,7 +227,8 @@ mod unix_impl {
         }
 
         /// Non-blocking `sendmmsg`. Sends at most [`BATCH_SEND_SIZE`] datagrams.
-        pub fn try_send_batch(&self, bufs: &[&[u8]]) -> std::io::Result<usize> {
+        pub fn try_send_batch(&self, bufs: &[&[u8]], peer: SocketAddr) -> std::io::Result<usize> {
+            let peer = SockAddr::from(peer);
             let n = bufs.len().min(BATCH_SEND_SIZE);
             if n == 0 {
                 return Ok(0);
@@ -253,8 +253,8 @@ mod unix_impl {
                 // The socket is unconnected, so every datagram carries its
                 // destination. `sendmmsg` only reads through msg_name; the cast
                 // to *mut is required by the C signature.
-                msg.msg_hdr.msg_name = self.peer.as_ptr() as *mut libc::c_void;
-                msg.msg_hdr.msg_namelen = self.peer.len();
+                msg.msg_hdr.msg_name = peer.as_ptr() as *mut libc::c_void;
+                msg.msg_hdr.msg_namelen = peer.len();
                 msg.msg_hdr.msg_iov = iov_ptr;
                 msg.msg_hdr.msg_iovlen = 1;
                 msgs[i].write(msg);
@@ -650,12 +650,12 @@ mod unix_impl {
             let a = loopback_socket();
             let b = loopback_socket();
             let (a_addr, b_addr) = (local_addr(&a), local_addr(&b));
-            let a = BatchUdpSocket::new(a, b_addr).unwrap();
-            let b = BatchUdpSocket::new(b, a_addr).unwrap();
+            let a = BatchUdpSocket::new(a).unwrap();
+            let b = BatchUdpSocket::new(b).unwrap();
 
             let payloads: [&[u8]; 3] = [b"one", b"two", b"three"];
-            assert_eq!(a.send_batch(&payloads).await.unwrap(), 3);
-            assert_eq!(a.send(b"four").await.unwrap(), 4);
+            assert_eq!(a.send_batch(&payloads, b_addr).await.unwrap(), 3);
+            assert_eq!(a.send(b"four", b_addr).await.unwrap(), 4);
 
             let mut buffer = RecvMmsgBuffer::new();
             let mut received = Vec::new();
@@ -684,13 +684,15 @@ mod unix_impl {
             let a = loopback_socket();
             let b = loopback_socket();
             a.set_send_buffer_size(1).unwrap();
-            let a = BatchUdpSocket::new(a, local_addr(&b)).unwrap();
+            let peer = local_addr(&b);
+            let a = BatchUdpSocket::new(a).unwrap();
 
             let payload = [0u8; 1316];
             let batch = [&payload[..]; 32];
             let mut timeouts = 0;
             for _ in 0..125 {
-                match tokio::time::timeout(Duration::from_millis(100), a.send_batch(&batch)).await {
+                let send = a.send_batch(&batch, peer);
+                match tokio::time::timeout(Duration::from_millis(100), send).await {
                     Ok(result) => {
                         result.expect("send_batch failed on loopback");
                     }
@@ -850,22 +852,20 @@ mod fallback_impl {
     /// destination on every send; see the Linux [`BatchUdpSocket::new`] for why.
     pub struct BatchUdpSocket {
         inner: UdpSocket,
-        peer: SocketAddr,
         generation: u64,
         last_sent_ms: AtomicU64,
     }
 
     impl BatchUdpSocket {
-        /// Create a new BatchUdpSocket from a socket2::Socket, sending to `peer`.
+        /// Create a new BatchUdpSocket without caching a destination.
         ///
         /// The socket must already be bound and set to non-blocking mode, and
         /// must not be connected.
-        pub fn new(socket: Socket, peer: SocketAddr) -> std::io::Result<Self> {
+        pub fn new(socket: Socket) -> std::io::Result<Self> {
             // Convert socket2::Socket to std::net::UdpSocket
             let std_socket: std::net::UdpSocket = socket.into();
             Ok(Self {
                 inner: UdpSocket::from_std(std_socket)?,
-                peer,
                 generation: super::next_socket_generation(),
                 last_sent_ms: AtomicU64::new(0),
             })
@@ -905,8 +905,8 @@ mod fallback_impl {
         }
 
         /// Send data to the peer.
-        pub async fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            let n = self.inner.send_to(buf, self.peer).await?;
+        pub async fn send(&self, buf: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
+            let n = self.inner.send_to(buf, peer).await?;
             self.record_sent();
             Ok(n)
         }
@@ -917,10 +917,10 @@ mod fallback_impl {
         /// exists only to keep [`BatchSender::flush`] platform-agnostic. It
         /// reports how many datagrams were accepted before the first error, so
         /// the caller's resend bookkeeping is identical on both paths.
-        pub async fn send_batch(&self, bufs: &[&[u8]]) -> std::io::Result<usize> {
+        pub async fn send_batch(&self, bufs: &[&[u8]], peer: SocketAddr) -> std::io::Result<usize> {
             let mut sent = 0;
             for buf in bufs {
-                match self.inner.send_to(buf, self.peer).await {
+                match self.inner.send_to(buf, peer).await {
                     Ok(_) => sent += 1,
                     // Mirror `sendmmsg`: once at least one datagram is away, a
                     // failure is reported as a short send, not an error. The
@@ -938,8 +938,8 @@ mod fallback_impl {
 
         /// Try to send data without blocking.
         #[allow(dead_code)]
-        pub fn try_send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            self.inner.try_send_to(buf, self.peer)
+        pub fn try_send(&self, buf: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
+            self.inner.try_send_to(buf, peer)
         }
 
         /// Try to receive data without blocking.

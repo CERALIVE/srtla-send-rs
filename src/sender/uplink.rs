@@ -29,6 +29,7 @@ pub type ConnectionId = u64;
 pub struct ConnIo {
     pub socket: Arc<BatchUdpSocket>,
     pub binder: Arc<dyn UplinkBinder>,
+    /// Authoritative even when a receiver move could not replace the socket.
     pub remote: SocketAddr,
     /// Identity (`link_id`) plus current socket key (`ip`, `iface`).
     pub spec: UplinkSpec,
@@ -71,11 +72,11 @@ impl ConnIo {
     /// (`net::send_all_datagrams`, `sendmmsg`-based) deliberately bypasses it.
     pub async fn send_control_padded(&self, pkt: &[u8]) -> std::io::Result<usize> {
         if pkt.len() >= MIN_CONTROL_PKT_LEN {
-            self.socket.send(pkt).await
+            self.socket.send(pkt, self.remote).await
         } else {
             let mut padded = [0u8; MIN_CONTROL_PKT_LEN];
             padded[..pkt.len()].copy_from_slice(pkt);
-            self.socket.send(&padded).await
+            self.socket.send(&padded, self.remote).await
         }
     }
 }

@@ -238,7 +238,7 @@ mod tests {
             match change {
                 BondChange::None => {
                     let new = &conn_io[&connections[2].conn_id];
-                    new.socket.send(b"new uplink").await.unwrap();
+                    new.socket.send(b"new uplink", new.remote).await.unwrap();
                     let mut buf = [0; 32];
                     let (n, from) =
                         tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
@@ -250,11 +250,8 @@ mod tests {
                 }
                 BondChange::Remote | BondChange::Rehome => {
                     for conn in connections.iter().skip(1) {
-                        conn_io[&conn.conn_id]
-                            .socket
-                            .send(b"safe uplink")
-                            .await
-                            .unwrap();
+                        let io = &conn_io[&conn.conn_id];
+                        io.socket.send(b"safe uplink", io.remote).await.unwrap();
                     }
                     let mut buf = [0; 32];
                     let (n, from) =

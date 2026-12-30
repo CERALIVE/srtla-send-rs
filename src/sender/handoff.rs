@@ -66,7 +66,10 @@ impl Handoff {
             let remote = io.remote;
             joins.push(Box::pin(async move {
                 let generation = socket.generation();
-                let sent = socket.send(&request).await.context("sending staged REG2")?;
+                let sent = socket
+                    .send(&request, remote)
+                    .await
+                    .context("sending staged REG2")?;
                 ensure!(sent == request.len(), "short staged REG2 send");
                 let mut buf = [0; 64];
                 let mut challenge = None;
@@ -94,7 +97,7 @@ impl Handoff {
                             let mut padded = [0; MIN_CONTROL_PKT_LEN];
                             padded[..probe.len()].copy_from_slice(&probe);
                             let sent = socket
-                                .send(&padded)
+                                .send(&padded, remote)
                                 .await
                                 .context("sending staged keepalive challenge")?;
                             ensure!(sent == padded.len(), "short staged keepalive send");

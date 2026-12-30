@@ -382,7 +382,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let source = socket.local_addr().unwrap();
-        io.socket = Arc::new(crate::net::BatchUdpSocket::new(socket.into(), addr).unwrap());
+        io.socket = Arc::new(crate::net::BatchUdpSocket::new(socket.into()).unwrap());
         io.binder = Arc::new(Refuse);
         let generation = io.socket.generation();
         let (tx, _rx) = create_uplink_channel();

@@ -476,7 +476,7 @@ fn connect_uplink(
         .map_err(|fault| anyhow::anyhow!("egress unavailable ({})", fault.as_str()))?;
     let link_binder = link_binder_for(spec, binder);
 
-    let socket = open_bound_socket(&mut egress, link_binder.as_ref(), spec.ip, remote)?;
+    let socket = open_bound_socket(&mut egress, link_binder.as_ref(), spec.ip)?;
 
     let conn_id = rand::rng().next_u64();
     let label = spec.label(&receiver.label_host(remote), receiver.port());
@@ -497,7 +497,6 @@ fn open_bound_socket(
     egress: &mut EgressLifecycle,
     binder: &dyn UplinkBinder,
     ip: IpAddr,
-    remote: SocketAddr,
 ) -> Result<Arc<BatchUdpSocket>> {
     let sock = create_uplink_socket(ip)?;
     #[cfg(target_os = "linux")]
@@ -517,7 +516,7 @@ fn open_bound_socket(
     } else {
         None
     };
-    let socket = Arc::new(BatchUdpSocket::new(sock, remote)?);
+    let socket = Arc::new(BatchUdpSocket::new(sock)?);
     #[cfg(target_os = "linux")]
     if let Some(((dev, inode), local)) = observed {
         let generation = socket.generation();
@@ -621,12 +620,7 @@ pub(super) fn rebuild_uplink_socket(
         .map_err(|fault| anyhow::anyhow!("egress unavailable ({})", fault.as_str()))?;
     io.route_health = observe_route_for(&io.spec);
 
-    io.socket = open_bound_socket(
-        &mut replacement,
-        io.binder.as_ref(),
-        conn.local_ip,
-        io.remote,
-    )?;
+    io.socket = open_bound_socket(&mut replacement, io.binder.as_ref(), conn.local_ip)?;
     io.egress = replacement;
 
     conn.reset_for_reconnect(now);
@@ -1176,7 +1170,7 @@ mod tests {
         let entry = &io[&connections[0].conn_id];
         let local = entry.socket.get_ref().local_addr().unwrap();
         assert!(local.is_ipv4(), "bound as {local}");
-        entry.socket.send(b"hello").await.unwrap();
+        entry.socket.send(b"hello", entry.remote).await.unwrap();
         let mut buf = [0u8; 16];
         let (n, from) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
