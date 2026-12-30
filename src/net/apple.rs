@@ -310,6 +310,30 @@ mod tests {
     }
 
     #[test]
+    fn mapped_source_uses_ipv4_but_keeps_the_written_override_key() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let interface = interface_name_for_ip(ip).unwrap();
+        for binder in [
+            AppleInterfaceBinder::new(),
+            AppleInterfaceBinder::new()
+                .with_interface(ip, "nosuchif0")
+                .with_interface(mapped, interface),
+        ] {
+            let socket = crate::net::create_uplink_socket(mapped).unwrap();
+            binder.bind(&socket, mapped).unwrap();
+            assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().ip(), ip);
+        }
+        let socket = crate::net::create_uplink_socket(mapped).unwrap();
+        assert!(
+            AppleInterfaceBinder::new()
+                .with_interface(mapped, "nosuchif0")
+                .bind(&socket, mapped)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn override_bypasses_address_lookup() {
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
