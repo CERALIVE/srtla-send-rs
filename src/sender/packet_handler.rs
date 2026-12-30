@@ -1328,6 +1328,53 @@ mod tests {
             assert_eq!(tracker.get(258, now + 15), Some(links[1].conn_id));
         }
 
+        #[tokio::test]
+        async fn a_confirmed_retry_behind_a_blocked_chunk_never_returns_to_flight() {
+            let mut links = create_test_connections(2).await;
+            let mut io = crate::test_helpers::create_test_conn_io_map(&links);
+            let sink = Sink::bind("127.0.0.1:0").unwrap();
+            sink.set_nonblocking(true).unwrap();
+            let link = io.get_mut(&links[0].conn_id).unwrap();
+            link.remote = sink.local_addr().unwrap();
+            let socket = link.socket.clone();
+            *socket.send_budget.lock().unwrap() = Some(0);
+            let mut tracker = SequenceTracker::new();
+            let now = srtla_core::utils::now_ms();
+            for seq in 101..=132 {
+                links[0].queue_data_packet(&data_packet(seq), Some(seq), now);
+            }
+            flush_all_batches_at(&mut links, &mut io, &mut tracker, now).await;
+            assert!(socket.blocked.load(Ordering::Relaxed));
+            let mut retry = data_packet(100);
+            srtla_protocol::SrtData::set_retransmit(&mut retry);
+            links[0].queue_data_packet(&retry, Some(100), now + 1);
+            let mut probe = data_packet(99);
+            srtla_protocol::SrtData::set_retransmit(&mut probe);
+            links[0].queue_probe_packet(&probe, 99, now + 1);
+            flush_all_batches_at(&mut links, &mut io, &mut tracker, now + 2).await;
+            assert_eq!(links[0].batch_sender.queued_count(), 34);
+            assert!(received(&sink).is_empty());
+
+            let mut feedback = SrtlaIncoming::default();
+            feedback.ack_numbers.push(101);
+            apply_link_feedback(1, &mut links, &tracker, false, &feedback, now + 3);
+            *socket.send_budget.lock().unwrap() = None;
+            flush_all_batches_at(&mut links, &mut io, &mut tracker, now + 15).await;
+            let packets = received(&sink);
+            let flight = links[0].in_flight_packets;
+            feedback.ack_numbers[0] = 133;
+            apply_link_feedback(1, &mut links, &tracker, false, &feedback, now + 16);
+            assert_eq!(
+                (packets.len(), flight, links[0].in_flight_packets),
+                (33, 32, 0)
+            );
+            let mut expected: Vec<_> = (101..=132).map(data_packet).collect();
+            expected.push(probe);
+            assert_eq!(packets, expected);
+            assert_eq!(links[0].data_packets_queued_total(), 34);
+            assert_eq!(links[0].telemetry(now + 16).bytes_sent_total, 34 * 24);
+        }
+
         async fn check(jammed: usize, prefix: usize) {
             let healthy = 1 - jammed;
             let mut links = create_test_connections(2).await;
