@@ -192,9 +192,10 @@ impl RehomeGate {
         );
 
         // Only rank answers after the whole-bond drift and family gates pass.
-        // Keep DNS order for unseen addresses and try the least recent first
-        // once all are known. Bound history to this answer plus the old pins.
-        self.tried.retain(|addr| fresh.contains(addr));
+        // A missing answer can return later in the same outage. Keep one
+        // entry per departed address until registration or an empty pool,
+        // moving revisited addresses to the back of the retry order.
+        self.tried.retain(|addr| !current.contains(addr));
         fresh.sort_by_key(|addr| self.tried.iter().position(|previous| previous == addr));
         self.tried.extend(current);
 
