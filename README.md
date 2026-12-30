@@ -30,6 +30,8 @@ This Rust implementation builds upon several open source projects and ideas:
 
 ### Scheduling Modes
 
+Both modes rank only links that can accept the packet. A link with 256 packets queued cannot take more video, even if it has the highest score. It still has room for up to 32 more control packets. If all queues are full, the sender cannot guarantee delivery.
+
 The sender supports two mutually exclusive scheduling modes:
 
 #### Enhanced Mode (Default)
@@ -416,11 +418,15 @@ Normal registration:
 - Sender (conn n): `SRTLA_REG2(full_id)`
 - Receiver: `SRTLA_REG3`
 
+If a socket is temporarily full, the sender keeps the registration request instead of waiting for a reply to a packet it could not send. It can resume when the socket becomes writable. Other modems keep working.
+
 ### Implementation Details
 
 - For each IP in `BIND_IPS_FILE`, the sender binds a UDP socket to that source address and sends to `SRTLA_HOST:SRTLA_PORT` with `sendto`. The socket is deliberately left unconnected, so it still accepts replies from a multi-homed receiver that answers from another address, or through a NAT that rewrites the reply source (`src/net/batch_recv.rs`).
 - Incoming SRT UDP packets are read on `SRT_LISTEN_PORT` and forwarded over the currently selected uplink based on the score `window / (in_flight + 1)`.
 - ACKs are applied to all uplinks to reduce in-flight counts; NAKs are attributed to the uplink that originally sent the sequence (tracked), falling back to the receiver uplink if unknown.
+- If an acknowledgement confirms a packet while a repeat is queued, the sender removes the repeat before it can consume more bandwidth. This does not remove an original packet that has never had a send attempt.
+- During an outage, the sender remembers which receiver addresses it has left, even if an address disappears from one lookup and returns later. This only affects which address it chooses when a move is already allowed.
 - **Burst NAK Detection**: The system tracks NAK bursts (multiple NAKs within 1 second) per connection. When quality scoring is enabled, connections with recent NAK bursts (≥5 NAKs in burst, within last 3 seconds) receive an additional 0.7x multiplier (30% reduction) to their quality score, helping avoid connections experiencing packet loss issues.
 - Keepalives are sent when idle, and periodically for RTT measurement; the RTT is smoothed. Window recovery is conservative and time-based when there are no recent NAKs.
 

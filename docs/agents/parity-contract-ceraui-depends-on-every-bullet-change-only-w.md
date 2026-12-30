@@ -163,7 +163,9 @@
   Every send uses `ConnIo.remote`, even if the replacement bind failed and the
   socket predates the move. Reads remain unconnected.
   Only after all current addresses disappear and a move is allowed, prefer
-  untried answers within each family. Registration clears the outage history.
+  untried answers within each family. Keep one entry per departed address
+  across missing answers. A registered link or an empty pool clears that
+  history. The minimum interval between lookup claims remains 60 seconds.
   Reordering alone never triggers a move.
   A failed lookup at startup dials nothing and waits for `SIGHUP` (fork behaviour, no
   crash loop). An IPv4-mapped source (`::ffff:a.b.c.d`) counts as IPv4: it gets an IPv4
@@ -238,6 +240,15 @@
 - **`-v/--version`** is operator-visible (CeraUI renders it in Settings → Versions).
   Shape: `<version> [(<branch>@<hash>[-dirty])] [srtla_send]`; the parenthetical is
   omitted, not placeholdered, when there is no git context. `src/version.rs`.
+- **Packet admission.** Exclude links without room for the current packet
+  before scoring, including priority overrides. Keep 256 media slots and 32
+  additional control slots. An advancing cumulative ACK retires a tracked
+  retransmission even behind a blocked chunk. Preserve never-offered originals
+  and untracked probes. Do not credit a refused write as in flight.
+- **Registration.** A transiently blocked REG1 starts no reply timeout.
+  An unsent group join grants no REG3. Retry the affected member on socket
+  readiness, with the existing housekeeping tick as fallback. A successful
+  broadcast recipient does not need another request.
 - **Scheduling modes are upstream's two:** `classic` and `enhanced` (default). No other
   value is accepted, pinned by `mode_accepts_only_the_upstream_value_set`.
 
