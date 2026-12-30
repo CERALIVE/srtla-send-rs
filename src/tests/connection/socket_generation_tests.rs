@@ -66,12 +66,18 @@ mod tests {
                 );
                 assert_eq!(reg.pending_reg2_conn(), None);
             } else {
-                assert!(peer.recv(&mut buf).unwrap() >= 2);
-                assert_eq!(buf[..2], SRTLA_TYPE_REG1.to_be_bytes());
                 assert_eq!(reg.pending_reg2_conn(), Some(id));
             }
             assert_eq!(reg.active_connections(), members);
         }
+        // A completed send does not imply the loopback receiver is readable yet.
+        let peer = UdpSocket::from_std(peer).unwrap();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv(&mut buf))
+            .await
+            .expect("no group start after the last member left")
+            .unwrap();
+        assert_eq!(n, srtla_protocol::SRTLA_TYPE_REG1_LEN);
+        assert_eq!(buf[..2], SRTLA_TYPE_REG1.to_be_bytes());
     }
 
     #[tokio::test]
