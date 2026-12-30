@@ -94,19 +94,9 @@ pub(crate) async fn process_uplink_packet_at(
             }
             // The ACK goes to the client here only, never through
             // `forward_to_client`: libsrt answers each ACK it reads with an
-            // ACKACK on the bonded uplinks. Try a synchronous send first
-            // (avoids a task context switch) and fall back to the channel only
-            // if the socket would block.
-            if let Some(addr) = client_addr
-                && client_dedup.should_forward_ack(data, now)
-            {
-                match local_listener.try_send_to(data, addr) {
-                    Ok(_) => {}
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        let _ = instant_forwarder.send((addr, SmallVec::from_slice_copy(data)));
-                    }
-                    Err(_) => {}
-                }
+            // ACKACK on the bonded uplinks. Only a successful send counts.
+            if let Some(addr) = client_addr {
+                client_dedup.forward_ack(local_listener, instant_forwarder, addr, data, now);
             }
         } else if pt == SRT_TYPE_NAK {
             let nak_list = ControlPacket::parse_srt_nak(data);

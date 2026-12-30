@@ -123,6 +123,10 @@ mod tests {
         bond.listener.writable().await.unwrap();
         bond.receive_on(1, &ack).await;
         bond.receive_on(2, &ack).await;
+        let (addr, queued) = bond.instant_rx.try_recv().unwrap();
+        bond.dedup
+            .retry_ack(&bond.listener, &bond.instant_tx, addr, &queued);
+        assert!(bond.instant_rx.is_empty());
         bond.listener
             .send_to(b"end", bond.client.local_addr().unwrap())
             .await
@@ -135,6 +139,21 @@ mod tests {
                 .unwrap();
             assert_eq!(&buf[..n], expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_deferred_ack_can_win_before_a_sibling_copy() {
+        let mut bond = Bond::new(2).await;
+        let ack = full_ack(2, 101);
+        bond.listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        bond.receive_on(0, &ack).await;
+        let (addr, queued) = bond.instant_rx.try_recv().unwrap();
+        bond.listener.writable().await.unwrap();
+        bond.dedup
+            .retry_ack(&bond.listener, &bond.instant_tx, addr, &queued);
+        bond.receive_on(1, &ack).await;
+        assert!(bond.instant_rx.is_empty());
+        assert_eq!(bond.delivered().await, vec![ack]);
     }
 
     #[tokio::test]

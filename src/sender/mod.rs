@@ -415,19 +415,6 @@ pub async fn run_sender_with_receiver(
     let (instant_tx, mut instant_rx) =
         tokio::sync::mpsc::unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
 
-    // Wrap local_listener in Arc for sharing
-    let local_listener = Arc::new(local_listener);
-
-    // Spawn instant forwarding task
-    {
-        let local_listener_clone = local_listener.clone();
-        tokio::spawn(async move {
-            while let Some((client_addr, ack_packet)) = instant_rx.recv().await {
-                let _ = local_listener_clone.send_to(&ack_packet, client_addr).await;
-            }
-        });
-    }
-
     let mut local_recv_buf = crate::net::RecvMmsgBuffer::new();
     let mut housekeeping_timer = time::interval_at(
         Instant::now() + Duration::from_millis(HOUSEKEEPING_INTERVAL_MS),
@@ -643,6 +630,14 @@ pub async fn run_sender_with_receiver(
                 }
 
                 tokio::select! {
+                    // The same owner handles both a writable sibling copy and
+                    // the deferred write, so only one can commit delivery.
+                    ready = local_listener.writable(), if !instant_rx.is_empty() => {
+                        ready?;
+                        if let Ok((addr, packet)) = instant_rx.try_recv() {
+                            client_dedup.retry_ack(&local_listener, &instant_tx, addr, &packet);
+                        }
+                    }
                     res = crate::net::recv_udp_batch(&local_listener, &mut local_recv_buf) => {
                         match res {
                             Ok(count) if count > 0 => {
