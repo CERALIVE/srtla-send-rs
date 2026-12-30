@@ -612,6 +612,14 @@ mod tests {
     }
 
     #[test]
+    fn rehome_opt_out_respects_command_line_then_file_then_default() {
+        assert!(!parse_with_file(&[], "").no_rehome);
+        assert!(parse_with_file(&[], "no_rehome = true").no_rehome);
+        assert!(!parse_with_file(&[], "no_rehome = false").no_rehome);
+        assert!(parse_with_file(&["--no-rehome"], "no_rehome = false").no_rehome);
+    }
+
+    #[test]
     fn file_overrides_clap_defaults() {
         let cli = parse_with_file(
             &[],
