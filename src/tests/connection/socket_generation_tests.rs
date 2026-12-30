@@ -10,13 +10,69 @@ mod tests {
     use smallvec::SmallVec;
     use srtla_core::registration::SrtlaRegistrationManager;
     use srtla_core::test_helpers::create_test_connection;
-    use srtla_protocol::{SRTLA_TYPE_REG3, SrtlaAck};
+    use srtla_protocol::{SRTLA_TYPE_REG1, SRTLA_TYPE_REG3, SrtlaAck};
     use tokio::net::UdpSocket;
     use tokio::sync::mpsc::unbounded_channel;
 
     use crate::config::DynamicConfig;
     use crate::sender::{ClientDedup, SequenceTracker, UplinkPacket, handle_uplink_packet};
     use crate::test_helpers::create_test_conn_io_map;
+
+    #[tokio::test]
+    async fn no_group_reply_uses_current_members_only_after_generation_validation() {
+        let mut links = crate::test_helpers::create_test_connections(2).await;
+        links[0].connected = false;
+        links[1].connected = true;
+        let id = links[0].conn_id;
+        let mut io = create_test_conn_io_map(&links);
+        let live = io[&id].socket.generation();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_nonblocking(true).unwrap();
+        io.get_mut(&id).unwrap().remote = peer.local_addr().unwrap();
+        let mut reg = SrtlaRegistrationManager::new();
+        let (tx, _rx) = unbounded_channel();
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = DynamicConfig::new();
+        let mut buf = [0; 1500];
+        let reply = srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes();
+        // A sibling just registered, then disappears before the next tick.
+        for (generation, members) in [(live + 1, 0), (live, 1), (live, 0)] {
+            if generation == live && members == 0 {
+                let removed = links.pop().unwrap();
+                io.remove(&removed.conn_id);
+            }
+            handle_uplink_packet(
+                UplinkPacket {
+                    conn_id: id,
+                    generation,
+                    bytes: SmallVec::from_slice_copy(&reply),
+                },
+                &mut links,
+                &io,
+                &mut reg,
+                &tx,
+                &mut ClientDedup::new(),
+                None,
+                &listener,
+                &SequenceTracker::new(),
+                &config.snapshot(),
+                &config,
+            )
+            .await;
+            if links.len() == 2 {
+                assert_eq!(
+                    peer.recv(&mut buf).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                assert_eq!(reg.pending_reg2_conn(), None);
+            } else {
+                assert!(peer.recv(&mut buf).unwrap() >= 2);
+                assert_eq!(buf[..2], SRTLA_TYPE_REG1.to_be_bytes());
+                assert_eq!(reg.pending_reg2_conn(), Some(id));
+            }
+            assert_eq!(reg.active_connections(), members);
+        }
+    }
 
     #[tokio::test]
     async fn a_reg3_from_a_retired_socket_does_not_register_the_link() {
