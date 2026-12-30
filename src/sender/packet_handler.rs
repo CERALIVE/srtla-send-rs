@@ -1141,6 +1141,74 @@ mod tests {
         pkt
     }
 
+    #[tokio::test]
+    async fn full_link_does_not_own_or_charge_an_unadmitted_retry() {
+        let mut links = crate::test_helpers::create_test_connections(2).await;
+        let mut tracker = SequenceTracker::new();
+        let mut selected = Some(0);
+        let mut io = ConnIoMap::new();
+        tracker.insert(901, links[0].conn_id, 1000);
+        for seq in 0..256 {
+            links[1].queue_data_packet(&data_packet(seq), Some(seq), 1000);
+        }
+        let mut retry = data_packet(901);
+        srtla_protocol::SrtData::set_retransmit(&mut retry);
+        for accepted in [false, true] {
+            if accepted {
+                let drained = links[1].take_batch(1015);
+                assert_eq!(drained.len(), 256);
+            }
+            forward_via_connection(
+                1,
+                &retry,
+                Some(901),
+                &mut links,
+                &mut io,
+                &mut selected,
+                &mut tracker,
+                1016,
+            )
+            .await;
+            let owner = usize::from(accepted);
+            assert_eq!(tracker.get(901, 1016), Some(links[owner].conn_id));
+            assert_eq!(selected, Some(owner));
+            let count = 256 + u64::from(accepted);
+            assert_eq!(links[1].data_packets_queued_total(), count);
+            assert_eq!(links[1].telemetry(1016).bytes_sent_total, count * 24);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_data_queue_reserves_one_bounded_batch_for_control() {
+        let mut links = [create_test_connection().await];
+        for seq in 0..256 {
+            links[0].queue_data_packet(&data_packet(seq), Some(seq), 1000);
+        }
+        let mut io = ConnIoMap::new();
+        let mut tracker = SequenceTracker::new();
+        for byte in 0x80..=0xa0 {
+            forward_via_connection(
+                0,
+                &[byte; 16],
+                None,
+                &mut links,
+                &mut io,
+                &mut None,
+                &mut tracker,
+                1001,
+            )
+            .await;
+        }
+        let batch = links[0].take_batch(1015);
+        assert_eq!(batch.len(), 288);
+        for (byte, (packet, seq, _)) in (0x80..0xa0).zip(batch.iter().skip(256)) {
+            assert_eq!(packet, &[byte; 16]);
+            assert_eq!(seq, None);
+        }
+        assert_eq!(links[0].data_packets_queued_total(), 256);
+        assert_eq!(links[0].telemetry(1015).bytes_sent_total, 256 * 24 + 32 * 16);
+    }
+
     #[cfg(target_os = "linux")]
     mod jam {
         use std::net::UdpSocket as Sink;
