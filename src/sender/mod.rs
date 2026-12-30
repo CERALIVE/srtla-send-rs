@@ -628,7 +628,20 @@ pub async fn run_sender_with_receiver(
                     batch_flush_armed = false;
                 }
 
+                let writable = housekeeping::writable_registration(&reg, &conn_io);
                 tokio::select! {
+                    id = writable => {
+                        // A spurious wake must not spin: after one attempt,
+                        // leave any remaining refusal to the existing tick.
+                        housekeeping::retry_write(
+                            id,
+                            &connections,
+                            &conn_io,
+                            &mut reg,
+                            srtla_core::utils::now_ms(),
+                            false,
+                        ).await;
+                    }
                     // The same owner handles both a writable sibling copy and
                     // the deferred write, so only one can commit delivery.
                     ready = local_listener.writable(), if !instant_rx.is_empty() => {

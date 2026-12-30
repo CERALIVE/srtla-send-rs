@@ -311,12 +311,16 @@ pub(crate) async fn handle_uplink_packet_at(
                 // Flush the deferred immediate-REG1 effect on this link's socket.
                 if let Some(pkt) = incoming.reg1_send.take()
                     && let Some(io) = conn_io.get(&connections[idx].conn_id)
-                    && let Err(e) = io.send_control_padded(&*pkt).await
                 {
-                    warn!(
-                        "{}: failed to send immediate REG1: {e}",
-                        connections[idx].label
-                    );
+                    super::housekeeping::send_registration(
+                        &connections[idx],
+                        io,
+                        reg,
+                        &*pkt,
+                        srtla_core::registration::DeferredRequest::Start,
+                        true,
+                    )
+                    .await;
                 }
                 // The SRT peer told us how deep its receive buffer is. That is
                 // the deadline every link is judged against, so it belongs on

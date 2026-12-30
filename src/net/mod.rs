@@ -113,7 +113,7 @@ pub fn send_all_datagrams(
     Ok((sent, sent))
 }
 
-fn buffer_full(error: &std::io::Error) -> bool {
+pub(crate) fn buffer_full(error: &std::io::Error) -> bool {
     if error.kind() == std::io::ErrorKind::WouldBlock {
         return true;
     }

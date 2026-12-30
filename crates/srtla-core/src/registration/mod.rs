@@ -44,7 +44,22 @@ pub struct RegDriverSends {
     pub broadcast_reg2: Option<[u8; SRTLA_TYPE_REG2_LEN]>,
 }
 
+/// An unsent request is not a grant to accept a reply.
+#[derive(Clone, Copy)]
+pub enum DeferredRequest {
+    Start,
+    Join,
+}
+
+pub struct DeferredWrite {
+    pub conn_id: u64,
+    pub generation: u64,
+    pub request: DeferredRequest,
+    pub watch_writable: bool,
+}
+
 pub struct SrtlaRegistrationManager {
+    deferred: SmallVec<DeferredWrite, 4>,
     pub srtla_id: [u8; SRTLA_ID_LEN],
     pending_reg2_conn: Option<u64>,
     pub(crate) pending_timeout_at_ms: u64,
@@ -87,6 +102,7 @@ impl SrtlaRegistrationManager {
         let mut id = [0u8; SRTLA_ID_LEN];
         rand::rng().fill_bytes(&mut id);
         Self {
+            deferred: SmallVec::new(),
             srtla_id: id,
             pending_reg2_conn: None,
             pending_timeout_at_ms: 0,
@@ -133,6 +149,7 @@ impl SrtlaRegistrationManager {
     /// true across a re-home keeps the normal scheduler in use during the new
     /// handshake.
     pub fn reset_for_rehome(&mut self) {
+        self.deferred.clear();
         rand::rng().fill_bytes(&mut self.srtla_id[SRTLA_ID_LEN / 2..]);
         self.pending_reg2_conn = None;
         self.pending_timeout_at_ms = 0;
@@ -172,10 +189,38 @@ impl SrtlaRegistrationManager {
         self.connected_snapshot.contains(&conn_id)
     }
 
+    pub fn deferred_writes(&self) -> &[DeferredWrite] {
+        &self.deferred
+    }
+
+    pub fn take_deferred_write(&mut self, id: u64) -> Option<DeferredWrite> {
+        let index = self.deferred.iter().position(|write| write.conn_id == id)?;
+        Some(self.deferred.remove(index))
+    }
+
+    /// Undo only the optimistic transition for this refused datagram.
+    pub fn defer_write(&mut self, write: DeferredWrite) {
+        let id = write.conn_id;
+        match write.request {
+            DeferredRequest::Start => {
+                if self.pending_reg2_conn != Some(id) {
+                    return;
+                }
+                self.pending_reg2_conn = None;
+                self.pending_timeout_at_ms = 0;
+                self.reg1_next_send_at_ms = 0;
+            }
+            DeferredRequest::Join => self.revoke_reg3_grant(id),
+        }
+        self.deferred.retain(|old| old.conn_id != id);
+        self.deferred.push(write);
+    }
+
     /// Build a REG1 packet for `conn_id` and advance into the "awaiting REG2"
     /// state. Pure: the caller transmits the returned bytes on the uplink and
     /// stamps [`SrtlaConnection::note_sent`].
     pub fn build_reg1_for(&mut self, conn_id: u64, now: u64) -> [u8; SRTLA_TYPE_REG1_LEN] {
+        self.deferred.clear();
         let pkt = RegPacket::reg1(&self.srtla_id);
         debug!("queueing REG1 for uplink {:x}", conn_id);
         info!("REG1 → uplink {:x} ({} bytes)", conn_id, pkt.len());
@@ -203,6 +248,7 @@ impl SrtlaRegistrationManager {
     /// Arm the existing grant for a REG2 send that was attempted, even on a
     /// hard send error. A socket still waiting for readiness has not attempted it.
     pub fn note_reg2_attempt(&mut self, conn_id: u64) {
+        self.deferred.retain(|write| write.conn_id != conn_id);
         debug!("queueing REG2 for uplink {:x}", conn_id);
         info!(
             "REG2 → uplink {:x} ({} bytes)",
@@ -294,6 +340,7 @@ impl SrtlaRegistrationManager {
         if self.active_connections == 0 {
             if let Some(conn_id) = self.reg1_target_conn {
                 if self.pending_reg2_conn.is_none() && now >= self.reg1_next_send_at_ms {
+                    self.deferred.clear();
                     let pkt = RegPacket::reg1(&self.srtla_id);
                     info!("REG1 → uplink {:x} ({} bytes)", conn_id, pkt.len());
                     self.pending_reg2_conn = Some(conn_id);
@@ -314,6 +361,7 @@ impl SrtlaRegistrationManager {
 
         // If flagged by REG2 reception, broadcast REG2 once to all uplinks
         if self.broadcast_reg2_pending {
+            self.deferred.clear();
             let pkt = self.current_group_reg2();
             info!(
                 "broadcast REG2 to {} uplinks ({} bytes)",
@@ -536,7 +584,12 @@ impl SrtlaRegistrationManager {
 
     /// A group start or its broadcast still owns the registration sends.
     pub fn group_registration_in_progress(&self) -> bool {
-        self.pending_reg2_conn.is_some() || self.broadcast_reg2_pending
+        self.pending_reg2_conn.is_some()
+            || self.broadcast_reg2_pending
+            || self
+                .deferred
+                .iter()
+                .any(|write| matches!(write.request, DeferredRequest::Start))
     }
 
     pub fn clear_pending_if_timed_out(&mut self, now_ms_value: u64) -> Option<u64> {
@@ -566,6 +619,8 @@ impl SrtlaRegistrationManager {
     /// pending REG1 or REG2 on a removed link does not stall the handshake until
     /// its timeout and a grant cannot outlive its link.
     pub fn forget_connections(&mut self, removed: &[u64], now: u64) {
+        self.deferred
+            .retain(|write| !removed.contains(&write.conn_id));
         if self
             .pending_reg2_conn
             .is_some_and(|id| removed.contains(&id))

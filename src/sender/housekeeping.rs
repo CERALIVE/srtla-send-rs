@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use anyhow::{Result, anyhow};
 use smallvec::SmallVec;
 use srtla_core::connection::SrtlaConnection;
-use srtla_core::registration::SrtlaRegistrationManager;
+use srtla_core::registration::{DeferredRequest, DeferredWrite, SrtlaRegistrationManager};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 
@@ -149,19 +149,30 @@ pub async fn handle_housekeeping(
         rehome.clear_outage();
     }
 
+    // Retry only the members whose last join never left the socket. A
+    // blocked group start is already retried by the normal driver below.
+    let joins: SmallVec<_, 4> = reg
+        .deferred_writes()
+        .iter()
+        .filter(|write| matches!(write.request, DeferredRequest::Join))
+        .map(|write| write.conn_id)
+        .collect();
+    for id in joins {
+        retry_write(id, connections, conn_io, reg, current_ms, true).await;
+    }
+
     // drive registration (send REG1/REG2 as needed)
     let sends = reg.reg_driver_pending_sends(connections, current_ms);
     if let Some((conn_id, pkt)) = sends.reg1
         && let Some(conn) = connections.iter().find(|c| c.conn_id == conn_id)
         && let Some(io) = conn_io.get(&conn.conn_id)
-        && let Err(e) = io.send_control_padded(&pkt).await
     {
-        warn!("Failed to send REG1 to uplink {conn_id:x}: {e:?}");
+        send_registration(conn, io, reg, &pkt, DeferredRequest::Start, true).await;
     }
     if let Some(pkt) = sends.broadcast_reg2 {
         for (i, conn) in connections.iter().enumerate() {
             if let Some(io) = conn_io.get(&conn.conn_id)
-                && io.send_control_padded(&pkt).await.is_ok()
+                && send_registration(conn, io, reg, &pkt, DeferredRequest::Join, true).await
             {
                 debug!("REG2 → uplink #{i} sent");
             }
@@ -249,6 +260,92 @@ pub async fn handle_housekeeping(
     Ok(())
 }
 
+pub(super) async fn send_registration(
+    conn: &SrtlaConnection,
+    io: &ConnIo,
+    reg: &mut SrtlaRegistrationManager,
+    packet: &[u8],
+    request: DeferredRequest,
+    watch_writable: bool,
+) -> bool {
+    match io.send_control_padded(packet).await {
+        Ok(_) => true,
+        Err(error) => {
+            if crate::net::buffer_full(&error) {
+                reg.defer_write(DeferredWrite {
+                    conn_id: conn.conn_id,
+                    generation: io.socket.generation(),
+                    request,
+                    watch_writable,
+                });
+            } else {
+                warn!("{}: registration send failed: {error}", conn.label);
+            }
+            false
+        }
+    }
+}
+
+/// Snapshot write interests before select borrows the registration manager.
+pub(super) fn writable_registration<'a>(
+    reg: &SrtlaRegistrationManager,
+    io: &'a ConnIoMap,
+) -> impl Future<Output = u64> + use<'a> {
+    let waiting: SmallVec<(u64, &tokio::net::UdpSocket), 4> = reg
+        .deferred_writes()
+        .iter()
+        .filter(|write| write.watch_writable)
+        .filter_map(|write| {
+            let socket = &io.get(&write.conn_id)?.socket;
+            (socket.generation() == write.generation).then_some((write.conn_id, socket.get_ref()))
+        })
+        .collect();
+    std::future::poll_fn(move |cx| {
+        for &(id, socket) in &waiting {
+            if socket.poll_send_ready(cx).is_ready() {
+                return std::task::Poll::Ready(id);
+            }
+        }
+        std::task::Poll::Pending
+    })
+}
+
+pub(super) async fn retry_write(
+    id: u64,
+    connections: &[SrtlaConnection],
+    io: &ConnIoMap,
+    reg: &mut SrtlaRegistrationManager,
+    now: u64,
+    watch_writable: bool,
+) {
+    let Some(write) = reg.take_deferred_write(id) else {
+        return;
+    };
+    let Some(conn) = connections.iter().find(|c| c.conn_id == id) else {
+        return;
+    };
+    let Some(io) = io.get(&id) else {
+        return;
+    };
+    if io.socket.generation() != write.generation
+        || io.egress.needs_rebind()
+        || io.egress.is_removed()
+    {
+        return;
+    }
+    let packet = match write.request {
+        DeferredRequest::Start => {
+            if reg.selected_conn_id() != Some(id) || connections.iter().any(|c| c.connected) {
+                return;
+            }
+            reg.build_reg1_for(id, now)
+        }
+        DeferredRequest::Join if conn.connected => reg.current_group_reg2(),
+        DeferredRequest::Join => reg.build_reg2(id),
+    };
+    send_registration(conn, io, reg, &packet, write.request, watch_writable).await;
+}
+
 async fn register_recovering_link(
     conn: &SrtlaConnection,
     io: Option<&ConnIo>,
@@ -260,20 +357,16 @@ async fn register_recovering_link(
         Some(id) if id == conn.conn_id => {
             info!("{label} marked for recovery; re-sending REG1");
             let pkt = reg.build_reg1_for(conn.conn_id, now);
-            if let Some(io) = io
-                && let Err(e) = io.send_control_padded(&pkt).await
-            {
-                warn!("Failed to send REG1 to {label}: {e:?}");
+            if let Some(io) = io {
+                send_registration(conn, io, reg, &pkt, DeferredRequest::Start, true).await;
             }
         }
         Some(_) => debug!("{label} recovering but another uplink is awaiting REG2; deferring"),
         None => {
             info!("{label} marked for recovery; re-sending REG2");
             let pkt = reg.build_reg2(conn.conn_id);
-            if let Some(io) = io
-                && let Err(e) = io.send_control_padded(&pkt).await
-            {
-                warn!("Failed to send REG2 to {label}: {e:?}");
+            if let Some(io) = io {
+                send_registration(conn, io, reg, &pkt, DeferredRequest::Join, true).await;
             }
         }
     }
@@ -438,6 +531,44 @@ mod tests {
             "the all-failed timeout must fire once a full {GLOBAL_TIMEOUT_MS}ms has elapsed since \
              failure"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn writable_reg1_resumes_before_housekeeping_without_replaying() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use srtla_protocol::SRTLA_TYPE_REG1;
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut bond = RehomeFixture::new(peer.local_addr().unwrap()).await;
+        let id = bond.connections[0].conn_id;
+        for link in &mut bond.connections {
+            link.connected = false;
+        }
+        let io = &bond.conn_io[&id];
+        let pkt = bond.reg.build_reg1_for(id, 100);
+        io.socket
+            .refuse_control_once
+            .store(SRTLA_TYPE_REG1, Ordering::Relaxed);
+        let conn = &bond.connections[0];
+        let request = DeferredRequest::Start;
+        assert!(!send_registration(conn, io, &mut bond.reg, &pkt, request, true).await);
+        let ready = writable_registration(&bond.reg, &bond.conn_io);
+        let limit = Duration::from_secs(2);
+        assert_eq!(tokio::time::timeout(limit, ready).await.unwrap(), id);
+        let links = &bond.connections;
+        retry_write(id, links, &bond.conn_io, &mut bond.reg, 101, false).await;
+        assert!(bond.reg.deferred_writes().is_empty());
+        assert_eq!(bond.reg.pending_reg2_conn(), Some(id));
+        let mut buf = [0; 1500];
+        let n = tokio::time::timeout(limit, peer.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], pkt.as_slice());
+        assert!(bond.reg.reg_driver_pending_sends(links, 1100).reg1.is_none());
     }
 
     #[cfg(target_os = "linux")]
