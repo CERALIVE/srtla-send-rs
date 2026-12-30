@@ -1155,6 +1155,96 @@ mod tests {
         pkt
     }
 
+    async fn check_enhanced_carrier_after_pressure(retry: bool) {
+        let mut links = crate::test_helpers::create_test_connections(2).await;
+        let config = ConfigSnapshot {
+            mode: srtla_core::mode::SchedulingMode::Enhanced,
+            quality_enabled: true,
+            ..ConfigSnapshot::default()
+        };
+        for (link, rtt) in links.iter_mut().zip([900.0, 1000.0]) {
+            link.weak = true;
+            for _ in 0..13 {
+                link.rtt.kalman_rtt.update(rtt);
+            }
+        }
+        let mut last = None;
+        let mut tracker = SequenceTracker::new();
+        let mut pin = ClientPin::new();
+        let mut log = NoLinkLog::default();
+        let critical = srtla_core::priority::CriticalWindow::new();
+        let mut io = ConnIoMap::new();
+        // The test owns the drain so the first link stays full for one choice.
+        for (seq, now, expected) in [
+            (1, 100_000, 0),
+            (257, 100_001, 1),
+            (258, 100_002, 0),
+            (259, 103_000, 0),
+        ] {
+            for link in &mut links {
+                link.note_packet_received(now);
+                link.note_srtla_ack_proof(now);
+            }
+            let mut packet = data_packet(seq);
+            if retry && seq != 1 {
+                srtla_protocol::SrtData::set_retransmit(&mut packet);
+            }
+            handle_srt_datagram(
+                &packet,
+                SocketAddr::from(([127, 0, 0, 1], 9000)),
+                &mut links,
+                &mut io,
+                &mut last,
+                &mut tracker,
+                &mut pin,
+                &mut log,
+                &mut None,
+                true,
+                &config,
+                &critical,
+                now,
+            )
+            .await;
+            assert_eq!(last, Some(expected), "packet {seq}, retry={retry}");
+            assert_eq!(tracker.get(seq, now), Some(links[expected].conn_id));
+            match seq {
+                1 => {
+                    assert!(links[0].is_sole_carrier());
+                    for extra in 2..=256 {
+                        links[0].queue_data_packet(&data_packet(extra), Some(extra), now);
+                    }
+                    assert_eq!(links[0].batch_sender.queued_count(), 256);
+                }
+                257 => {
+                    assert_eq!(links[0].in_flight_packets, 0);
+                    for (link, count) in links.iter_mut().zip([256, 1]) {
+                        let drained = link.take_batch(now);
+                        assert_eq!(drained.len(), count);
+                        link.handle_srt_ack(257, now, false);
+                        assert_eq!(link.in_flight_packets, 0);
+                    }
+                }
+                _ => {
+                    assert!(links[0].is_sole_carrier());
+                    assert!(links[1].is_sole_carrier_excluded());
+                    assert_eq!(links[0].sole_carrier_elections(), 0);
+                    assert_eq!(links[1].sole_carrier_elections(), 0);
+                    assert_eq!(links[0].rejoin_ramp_multiplier(now), 1.0);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn enhanced_originals_resume_on_the_incumbent_after_pressure() {
+        check_enhanced_carrier_after_pressure(false).await;
+    }
+
+    #[tokio::test]
+    async fn enhanced_retries_resume_on_the_incumbent_after_pressure() {
+        check_enhanced_carrier_after_pressure(true).await;
+    }
+
     #[tokio::test]
     async fn media_capacity_does_not_consume_the_control_reserve() {
         let mut links = crate::test_helpers::create_test_connections(2).await;
