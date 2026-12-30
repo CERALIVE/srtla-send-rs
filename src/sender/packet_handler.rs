@@ -4,7 +4,7 @@ use anyhow::Result;
 use smallvec::SmallVec;
 use srtla_core::connection::{SrtlaConnection, SrtlaIncoming};
 use srtla_core::registration::SrtlaRegistrationManager;
-use srtla_core::selection::select_connection_idx;
+use srtla_core::selection::{PacketKind, select_connection_idx, select_for_packet};
 use srtla_core::seq::srt_ack_last_acked;
 use srtla_protocol::{ControlPacket, SRTLA_TYPE_REG_NGP};
 use tokio::net::UdpSocket;
@@ -408,10 +408,12 @@ fn select_pre_registration_connection(
     connections: &[SrtlaConnection],
     last_selected_idx: Option<usize>,
     now_ms: u64,
+    kind: PacketKind,
 ) -> Option<usize> {
     // Try to reuse the last selected connection if it's still valid
     if let Some(idx) = last_selected_idx
         && let Some(conn) = connections.get(idx)
+        && kind.fits(conn)
         && conn.connected
         && !conn.is_timed_out(now_ms)
     {
@@ -422,7 +424,7 @@ fn select_pre_registration_connection(
     connections
         .iter()
         .enumerate()
-        .find(|(_, c)| !c.is_timed_out(now_ms))
+        .find(|(_, c)| kind.fits(c) && !c.is_timed_out(now_ms))
         .map(|(i, _)| i)
 }
 
@@ -554,9 +556,17 @@ pub async fn handle_srt_datagram(
         note_srt_session_start(isn, connections, last_session_isn);
     }
     let seq = srtla_protocol::SrtData::sequence_number(pkt);
+    let kind = match seq {
+        Some(_) => PacketKind::Media,
+        None => PacketKind::Control,
+    };
     if !registration_complete {
-        let sel_idx =
-            select_pre_registration_connection(connections, *last_selected_idx, packet_time_ms);
+        let sel_idx = select_pre_registration_connection(
+            connections,
+            *last_selected_idx,
+            packet_time_ms,
+            kind,
+        );
         if let Some(sel_idx) = sel_idx {
             forward_via_connection(
                 sel_idx,
@@ -573,15 +583,23 @@ pub async fn handle_srt_datagram(
         return;
     }
 
-    let sel_idx = choose_link(
-        connections,
-        *last_selected_idx,
-        packet_time_ms,
-        config_snap,
-        seq.is_some()
-            && (critical_window.is_critical_now(packet_time_ms)
-                || srtla_protocol::SrtData::is_retransmit(pkt)),
-    );
+    let sel_idx = match kind {
+        PacketKind::Media => choose_link(
+            connections,
+            *last_selected_idx,
+            packet_time_ms,
+            config_snap,
+            critical_window.is_critical_now(packet_time_ms)
+                || srtla_protocol::SrtData::is_retransmit(pkt),
+        ),
+        PacketKind::Control => select_for_packet(
+            connections,
+            *last_selected_idx,
+            packet_time_ms,
+            config_snap,
+            kind,
+        ),
+    };
 
     if let Some(sel_idx) = sel_idx {
         let admitted = forward_via_connection(
@@ -1131,6 +1149,36 @@ mod tests {
         pkt[..4].copy_from_slice(&seq.to_be_bytes());
         pkt[16..].copy_from_slice(b"payload!");
         pkt
+    }
+
+    #[tokio::test]
+    async fn media_capacity_does_not_consume_the_control_reserve() {
+        let mut links = crate::test_helpers::create_test_connections(2).await;
+        let config = ConfigSnapshot::default();
+        let now = srtla_core::utils::now_ms();
+        for link in &mut links {
+            for seq in 0..256 {
+                link.queue_data_packet(&data_packet(seq), Some(seq), now);
+            }
+        }
+        assert_eq!(choose_link(&mut links, None, now, &config, true), None);
+        assert_eq!(
+            select_pre_registration_connection(&links, Some(0), now, PacketKind::Media),
+            None
+        );
+        assert!(select_for_packet(&mut links, None, now, &config, PacketKind::Control).is_some());
+        let drained = links[1].take_batch(now);
+        assert_eq!(drained.len(), 256);
+        for must_land in [false, true] {
+            assert_eq!(
+                choose_link(&mut links, Some(0), now, &config, must_land),
+                Some(1)
+            );
+        }
+        assert_eq!(
+            select_pre_registration_connection(&links, Some(0), now, PacketKind::Media),
+            Some(1)
+        );
     }
 
     #[tokio::test]

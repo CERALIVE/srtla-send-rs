@@ -164,7 +164,8 @@ pub fn select_best_quality_idx(
     let mut eligible = 0usize;
 
     for (i, conn) in conns.iter().enumerate() {
-        if !conn.is_eligible_for_priority_override(now_ms)
+        if !conn.batch_sender.accepts_data()
+            || !conn.is_eligible_for_priority_override(now_ms)
             || crate::selection::enhanced::in_flight_cap_exceeded(conn)
         {
             continue;

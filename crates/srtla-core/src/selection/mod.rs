@@ -28,6 +28,26 @@ use crate::config_snapshot::ConfigSnapshot;
 use crate::connection::SrtlaConnection;
 use crate::mode::SchedulingMode;
 
+/// Admission depends on the packet, not on the link's score or loss history.
+#[derive(Clone, Copy)]
+pub enum PacketKind {
+    Media,
+    Control,
+}
+
+impl PacketKind {
+    pub fn fits(self, link: &SrtlaConnection) -> bool {
+        match self {
+            Self::Media => link.batch_sender.accepts_data(),
+            Self::Control => link.batch_sender.accepts_control(),
+        }
+    }
+
+    fn eligible(self, c: &SrtlaConnection, now: u64) -> bool {
+        self.fits(c) && !c.is_timed_out(now) && c.is_schedulable() && !c.stall_gated
+    }
+}
+
 /// Select the best connection index based on mode and configuration
 ///
 /// # Arguments
@@ -45,6 +65,16 @@ pub fn select_connection_idx(
     current_time_ms: u64,
     config: &ConfigSnapshot,
 ) -> Option<usize> {
+    select_for_packet(conns, last_idx, current_time_ms, config, PacketKind::Media)
+}
+
+pub fn select_for_packet(
+    conns: &mut [SrtlaConnection],
+    last_idx: Option<usize>,
+    current_time_ms: u64,
+    config: &ConfigSnapshot,
+    kind: PacketKind,
+) -> Option<usize> {
     // Stalled-link deselect (default on). A link is gated only when its stall
     // latch is engaged AND at least one healthier link can carry the traffic,
     // so the last usable link is never gated — the mode selectors then skip
@@ -55,7 +85,7 @@ pub fn select_connection_idx(
     // hysteresis — no blind reprobe, no single-sample flap). Recomputed for
     // every link on every call so the flag can never go stale; collapses to
     // clearing flag and latch when the guard is off.
-    apply_stall_gate(conns, current_time_ms, config);
+    apply_stall_gate(conns, current_time_ms, config, kind);
 
     match config.mode {
         SchedulingMode::Classic => {
@@ -69,15 +99,16 @@ pub fn select_connection_idx(
                 c.clear_quality_gate_state();
             }
             // Classic mode: simple capacity-based selection (no dampening, matches original C)
-            classic::select_connection(conns, current_time_ms)
+            classic::select_connection(conns, current_time_ms, kind)
         }
         SchedulingMode::Enhanced => {
             // Enhanced mode: quality-aware selection with score hysteresis.
-            enhanced::select_connection(
+            enhanced::select_for_packet(
                 conns,
                 last_idx,
                 current_time_ms,
                 config.effective_quality_enabled(),
+                kind,
             )
         }
     }
@@ -108,10 +139,15 @@ pub fn select_connection_idx(
 /// receive buffer reach `is_timed_out` and `update_stall_latch` callers that do
 /// not carry a config.
 #[inline]
-fn apply_stall_gate(conns: &mut [SrtlaConnection], current_time_ms: u64, config: &ConfigSnapshot) {
+fn apply_stall_gate(
+    conns: &mut [SrtlaConnection],
+    current_time_ms: u64,
+    config: &ConfigSnapshot,
+    kind: PacketKind,
+) {
     let mut any_healthy = false;
     for c in conns.iter_mut() {
-        if c.refresh_stall_state(current_time_ms, config) {
+        if c.refresh_stall_state(current_time_ms, config) && kind.fits(c) {
             any_healthy = true;
         }
     }

@@ -125,10 +125,11 @@ pub fn sole_carrier_handover(
 /// by the usual penalty path) or because no link is a candidate at all, in
 /// which case the caller's existing full-pool fallback stands and the packet is
 /// never dropped for want of a carrier.
-fn elect_sole_carrier(
+fn elect_sole_carrier_for(
     conns: &mut [SrtlaConnection],
     current_time_ms: u64,
     any_quality_ok: bool,
+    kind: super::PacketKind,
 ) -> Option<usize> {
     if any_quality_ok {
         for c in conns.iter_mut() {
@@ -137,9 +138,7 @@ fn elect_sole_carrier(
         return None;
     }
 
-    let candidate = |c: &SrtlaConnection| {
-        !c.is_timed_out(current_time_ms) && c.is_schedulable() && !c.stall_gated
-    };
+    let candidate = |c: &SrtlaConnection| kind.eligible(c, current_time_ms);
 
     let mut incumbent: Option<usize> = None;
     // Lowest smoothed RTT wins, and a link with no RTT yet cannot win on
@@ -300,6 +299,22 @@ pub fn select_connection(
     current_time_ms: u64,
     enable_quality: bool,
 ) -> Option<usize> {
+    select_for_packet(
+        conns,
+        last_idx,
+        current_time_ms,
+        enable_quality,
+        super::PacketKind::Media,
+    )
+}
+
+pub(super) fn select_for_packet(
+    conns: &mut [SrtlaConnection],
+    last_idx: Option<usize>,
+    current_time_ms: u64,
+    enable_quality: bool,
+    kind: super::PacketKind,
+) -> Option<usize> {
     // First pass: discover in a single sweep whether at least one un-gated
     // connection can carry the packet (`any_unconstrained`) and whether at
     // least one link passes the sustained quality gates (`any_quality_ok`).
@@ -317,12 +332,7 @@ pub fn select_connection(
     let mut any_unconstrained = false;
     let mut any_quality_ok = false;
     for c in conns.iter() {
-        if !c.is_timed_out(current_time_ms)
-            && c.is_schedulable()
-            && !c.weak
-            && !c.loss_degraded
-            && !c.stall_gated
-        {
+        if kind.eligible(c, current_time_ms) && !c.weak && !c.loss_degraded {
             any_quality_ok = true;
             if !any_unconstrained && !in_flight_cap_exceeded(c) {
                 any_unconstrained = true;
@@ -330,7 +340,7 @@ pub fn select_connection(
             }
         }
     }
-    let sole_carrier = elect_sole_carrier(conns, current_time_ms, any_quality_ok);
+    let sole_carrier = elect_sole_carrier_for(conns, current_time_ms, any_quality_ok, kind);
 
     // Decide who is held out of the payload rotation entirely, as opposed to
     // merely demoted, and score the remaining candidates in the same pass.
@@ -347,7 +357,7 @@ pub fn select_connection(
     let mut current_score: Option<f64> = None;
 
     for (i, c) in conns.iter_mut().enumerate() {
-        let schedulable = !c.is_timed_out(current_time_ms) && c.is_schedulable() && !c.stall_gated;
+        let schedulable = kind.eligible(c, current_time_ms);
         let late = c.is_late_for_exclusion();
         let excluded = schedulable
             && ((any_unconstrained && late) || (sole_carrier.is_some() && Some(i) != sole_carrier));
@@ -485,6 +495,14 @@ mod tests {
     use super::*;
     use crate::connection::SrtlaConnection;
     use crate::test_helpers::create_test_connections;
+
+    fn elect_sole_carrier(
+        conns: &mut [super::SrtlaConnection],
+        now: u64,
+        healthy: bool,
+    ) -> Option<usize> {
+        super::elect_sole_carrier_for(conns, now, healthy, crate::selection::PacketKind::Media)
+    }
 
     fn one_conn() -> SrtlaConnection {
         let rt = tokio::runtime::Runtime::new().unwrap();
