@@ -196,11 +196,10 @@ mod unix_impl {
         /// Try to send data without blocking.
         ///
         /// Returns WouldBlock if the socket is not ready.
-        #[allow(dead_code)]
         pub fn try_send(&self, buf: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
-            self.inner.try_io(Interest::WRITABLE, || {
-                SockRef::from(&self.inner).send_to(buf, &peer.into())
-            })
+            let n = SockRef::from(&self.inner).send_to(buf, &peer.into())?;
+            self.record_sent();
+            Ok(n)
         }
 
         /// Send several datagrams to the peer in one `sendmmsg` syscall.
@@ -224,12 +223,7 @@ mod unix_impl {
                     // queued; that is not a send failure, so retry rather than
                     // tearing the link down.
                     Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Ok(n) => {
-                        if n > 0 {
-                            self.record_sent();
-                        }
-                        return Ok(n);
-                    }
+                    Ok(n) => return Ok(n),
                     Err(e) => return Err(e),
                 }
             }
@@ -293,6 +287,9 @@ mod unix_impl {
 
             if ret < 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if ret > 0 {
+                self.record_sent();
             }
             Ok(ret as usize)
         }
@@ -956,9 +953,17 @@ mod fallback_impl {
         }
 
         /// Try to send data without blocking.
-        #[allow(dead_code)]
         pub fn try_send(&self, buf: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
-            self.inner.try_send_to(buf, peer)
+            let n = socket2::SockRef::from(&self.inner).send_to(buf, &peer.into())?;
+            self.record_sent();
+            Ok(n)
+        }
+
+        pub fn try_send_batch(&self, bufs: &[&[u8]], peer: SocketAddr) -> std::io::Result<usize> {
+            let Some(first) = bufs.first() else {
+                return Ok(0);
+            };
+            self.try_send(first, peer).map(|_| 1)
         }
 
         /// Try to receive data without blocking.

@@ -765,47 +765,26 @@ async fn send_stall_probes(
     }
 }
 
-/// Drain a connection's batch queue and transmit it on the link's socket.
-///
-/// The pure `take_batch` half (queue drain + in-flight registration) lives on
-/// `SrtlaConnection`; this is the I/O half. `BatchUdpSocket` stamps its own
-/// `last_sent_ms` once the kernel accepts datagrams.
-///
-/// Errors are not handled here — every caller goes through [`flush_connection`],
-/// which owns the recovery arm.
-async fn send_connection_batch(
+/// Register only accepted datagrams. A full socket leaves its suffix queued
+/// for the next flush; another link never waits on this socket.
+fn send_connection_batch(
     conn: &mut SrtlaConnection,
     io: &ConnIo,
     now: u64,
 ) -> Result<(), crate::net::BatchSendError> {
-    let batch = conn.take_batch(now);
+    let batch = conn.batch_sender.drain(now);
     if batch.is_empty() {
         return Ok(());
     }
-    let result = {
+    let (sent, offered) = {
         let bufs = batch.datagrams();
-        crate::net::send_all_datagrams(&io.socket, io.remote, &bufs).await
+        crate::net::send_all_datagrams(&io.socket, io.remote, &bufs)?
     };
-    conn.recycle_batch(batch);
-    result?;
+    conn.finish_batch(batch, sent, offered);
     Ok(())
 }
 
-/// Flush one link's batch and, if the socket refuses it, put the link into
-/// recovery.
-///
-/// The single place a batch flush may fail. `take_batch` registers the whole
-/// drained batch as in-flight *before* the I/O is attempted, and only
-/// `mark_for_recovery` clears those registrations again — so a flush path that
-/// merely logs its error leaves phantom in-flight packets that quietly crush the
-/// link's score for as long as it stays up. All three flush paths (threshold,
-/// probe, and the periodic timer) funnel through here so none can forget.
-///
-/// The unconfirmed remainder of a partial send is dropped deliberately, not
-/// re-queued: recovery resets the link to `Registering` with a cold window and
-/// an empty queue, so bytes pushed back onto it would be aimed at a path that is
-/// being torn down. SRT's own NAK/retransmit refills the hole over whichever
-/// links are healthy, which is exactly what should carry it.
+/// Hard errors still retire the link and its tracker entries on every path.
 async fn flush_connection(
     conn: &mut SrtlaConnection,
     io: &mut ConnIo,
@@ -813,7 +792,7 @@ async fn flush_connection(
     what: &str,
     now: u64,
 ) {
-    if let Err(e) = send_connection_batch(conn, io, now).await {
+    if let Err(e) = send_connection_batch(conn, io, now) {
         // ADR-003: on a device-bound socket, `ENODEV`/`ENETUNREACH` says the
         // *binding* is dead, not that this particular send was unlucky —
         // `SO_BINDTODEVICE` froze an ifindex that has stopped describing the
@@ -1344,11 +1323,21 @@ mod tests {
                 assert!(finished, "sender still waiting on writability");
             }
             assert!(links[jammed].connected);
+            let blocked = &links[jammed];
+            assert_eq!(blocked.in_flight_packets, prefix as i32);
+            assert_eq!(blocked.batch_sender.queued_count(), 2 - prefix as i32);
+            assert_eq!(blocked.data_packets_queued_total(), 2);
+            assert_eq!(blocked.telemetry(now + 15).bytes_sent_total, 48);
+            assert_eq!(tracker.get(103, now + 15), Some(links[healthy].conn_id));
             *full.send_budget.lock().unwrap() = None;
             advance_test_clock(Duration::from_millis(15)).await;
             flush_all_batches_at(&mut links, &mut io, &mut tracker, now + 30).await;
             assert_eq!(received(&sinks[jammed]), old[prefix..]);
             assert!(received(&sinks[healthy]).is_empty());
+            assert_eq!(links[jammed].in_flight_packets, 2);
+            assert_eq!(links[jammed].batch_sender.queued_count(), 0);
+            assert_eq!(links[jammed].data_packets_queued_total(), 2);
+            assert_eq!(links[jammed].telemetry(now + 30).bytes_sent_total, 48);
         }
 
         #[tokio::test(start_paused = true)]

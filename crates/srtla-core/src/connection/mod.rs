@@ -813,31 +813,21 @@ impl SrtlaConnection {
         !self.pending_naks.is_empty()
     }
 
-    /// Drain the batch queue for transmission.
-    ///
-    /// Pure builder: registers each tracked packet as in-flight and returns the
-    /// queued datagrams. The shell sends them (see `net::send_all_datagrams`)
-    /// and must, on *any* send error, put the link into recovery — the shell
-    /// funnels every flush path through one helper so none can skip it (see
-    /// `sender::packet_handler::flush_connection`).
-    ///
-    /// In-flight registration is deliberately optimistic and covers the whole
-    /// batch, including a suffix a partial send never put on the wire:
-    /// [`Self::mark_for_recovery`] clears `packet_log` and zeroes
-    /// `in_flight_packets` wholesale, so registering the confirmed prefix only
-    /// would buy nothing and would cost a second pass over the batch on the hot
-    /// path. What makes the accounting truthful is the guarantee that a failed
-    /// flush always recovers.
-    ///
-    /// Does **not** stamp `last_sent`: that records when bytes actually reached
-    /// the socket, so the shell stamps it with [`Self::note_sent`] once the I/O
-    /// is confirmed. Empty when nothing was queued.
+    /// Drain and register a whole batch for callers that accept every packet.
     pub fn take_batch(&mut self, now: u64) -> DrainedBatch {
         let batch = self.batch_sender.drain(now);
-        if batch.is_empty() {
-            return batch;
-        }
-        for (data, seq, send_time_ms) in batch.iter() {
+        self.register_prefix(&batch, batch.len());
+        batch
+    }
+
+    /// The socket accepted only the prefix. The suffix stays queued, not in flight.
+    pub fn finish_batch(&mut self, batch: DrainedBatch, sent: usize, offered: usize) {
+        self.register_prefix(&batch, sent);
+        self.batch_sender.restore(batch, sent, offered);
+    }
+
+    fn register_prefix(&mut self, batch: &DrainedBatch, sent: usize) {
+        for (data, seq, send_time_ms) in batch.iter().take(sent) {
             if let Some(s) = seq {
                 let seq = s as i32;
                 self.register_packet(seq, send_time_ms);
@@ -853,7 +843,6 @@ impl SrtlaConnection {
                 }
             }
         }
-        batch
     }
 
     /// Return a drained batch's backing buffers to this connection's `BatchSender`
