@@ -503,6 +503,11 @@ pub async fn run_sender_with_receiver(
     #[cfg(unix)]
     macro_rules! commit_reload {
         ($plan:expr, $staged:expr, $update:expr) => {{
+            let added: SmallVec<_, 4> = $staged
+                .iter()
+                .flatten()
+                .map(|(conn, _)| conn.conn_id)
+                .collect();
             shared_stats.observe_session_bytes(&connections);
             connections::apply_reload(
                 connections::ReloadPool {
@@ -529,6 +534,12 @@ pub async fn run_sender_with_receiver(
                     }
                 }
             }
+            // Only new sockets join. A staged handoff winner is already registered.
+            reload_join = reload_join::ReloadJoin::start(
+                &added,
+                (&connections, &conn_io),
+                (link_source.adopted_order(), rehome.rehome_count(), &reg),
+            );
         }};
     }
 
@@ -548,25 +559,6 @@ pub async fn run_sender_with_receiver(
                 return Ok(());
             }
         };
-    }
-
-    // Joins every added socket that is not registered yet, including the
-    // replacements that did not win a handoff.
-    #[cfg(unix)]
-    macro_rules! commit_mapped_reload {
-        ($plan:expr, $staged:expr, $update:expr) => {{
-            let added: SmallVec<_, 4> = $staged
-                .iter()
-                .flatten()
-                .map(|(conn, _)| conn.conn_id)
-                .collect();
-            commit_reload!($plan, $staged, Some($update));
-            reload_join = reload_join::ReloadJoin::start(
-                &added,
-                (&connections, &conn_io),
-                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-            );
-        }};
     }
 
     #[cfg(unix)]
@@ -607,7 +599,7 @@ pub async fn run_sender_with_receiver(
                                 }
                             }
                         }
-                        Ok(staged) => commit_mapped_reload!(plan, staged, update),
+                        Ok(staged) => commit_reload!(plan, staged, Some(update)),
                         Err(error) => {
                             warn!("mapped reload refused; retaining live sockets: {error:#}");
                             link_source.admission_failed();
@@ -638,7 +630,7 @@ pub async fn run_sender_with_receiver(
                 {
                     check_reload_shutdown!();
                     info!("mapped handoff safe without a new join");
-                    commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                    commit_reload!(waiting.plan, waiting.staged, Some(waiting.update));
                 }
                 let needs_batch_timer = connections.iter().any(|c| c.needs_flush_timer());
                 if needs_batch_timer && !batch_flush_armed {
@@ -966,7 +958,7 @@ pub async fn run_sender_with_receiver(
                 match result {
                     Ok(()) => {
                         info!("mapped handoff confirmed on the current receiver group");
-                        commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                        commit_reload!(waiting.plan, waiting.staged, Some(waiting.update));
                     }
                     Err(error) => {
                         warn!("mapped handoff refused; retaining live sockets: {error:#}");

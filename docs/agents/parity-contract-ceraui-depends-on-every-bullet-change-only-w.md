@@ -135,7 +135,7 @@
   cannot replay configured rows on a mapped bond; a coherent replacement only
   commits after all required sockets open (ADR-003 §§4.3, 6). Without `--bind-map`,
   SIGHUP is upstream's best-effort reload plus the guard below.
-- An applied mapped reload that keeps a usable uplink in the established group
+- An applied plain or mapped reload that keeps a usable uplink in the established group
   starts that group's REG2 on each new socket at apply time, without waiting
   for a housekeeping refresh or blocking forwarding on writability. Pending
   sends are bounded and apply only to the same map, group and socket. A staged
