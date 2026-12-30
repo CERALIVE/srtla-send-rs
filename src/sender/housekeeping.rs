@@ -574,6 +574,65 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn a_second_reg1_refusal_yields_to_the_existing_tick() {
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        use srtla_protocol::SRTLA_TYPE_REG1;
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut bond = RehomeFixture::new(peer.local_addr().unwrap()).await;
+        let mut gate = RehomeGate::new(false);
+        bond.keep_all_uplinks_live(10_000);
+        for conn in &mut bond.connections {
+            conn.connected = false;
+        }
+        let id = bond.connections[0].conn_id;
+        let socket = bond.conn_io[&id].socket.clone();
+        let refuse = || {
+            socket
+                .refuse_control_once
+                .store(SRTLA_TYPE_REG1, Ordering::Relaxed);
+        };
+        bond.reg.set_reg1_target_conn(Some(id));
+        refuse();
+        bond.tick(&mut gate, 10_000).await.unwrap();
+        let ready = writable_registration(&bond.reg, &bond.conn_io);
+        let limit = Duration::from_secs(2);
+        assert_eq!(tokio::time::timeout(limit, ready).await.unwrap(), id);
+        refuse();
+        let links = &bond.connections;
+        retry_write(id, links, &bond.conn_io, &mut bond.reg, 10_001, false).await;
+        assert_eq!(socket.refuse_control_once.load(Ordering::Relaxed), 0);
+        assert_eq!(bond.reg.pending_reg2_conn(), None);
+        assert_eq!(bond.reg.pending_timeout_at_ms(), 0);
+        {
+            // The socket is writable, but the same readiness must not spin.
+            let writable = socket.get_ref().writable();
+            tokio::time::timeout(limit, writable).await.unwrap().unwrap();
+            let mut ready = std::pin::pin!(writable_registration(&bond.reg, &bond.conn_io));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(ready.as_mut().poll(&mut cx).is_pending());
+        }
+        bond.tick(&mut gate, 11_000).await.unwrap();
+        assert!(bond.reg.deferred_writes().is_empty());
+        assert_eq!(bond.reg.pending_reg2_conn(), Some(id));
+        assert_eq!(bond.reg.pending_timeout_at_ms(), 15_000);
+        assert!(socket.last_sent_ms().is_some());
+        let peer = peer.into_std().unwrap();
+        let mut buf = [0; 1500];
+        let mut starts = Vec::new();
+        while let Ok((_, from)) = peer.recv_from(&mut buf) {
+            if buf[..2] == SRTLA_TYPE_REG1.to_be_bytes() {
+                starts.push(from);
+            }
+        }
+        assert_eq!(starts, [socket.get_ref().local_addr().unwrap()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn a_refused_reg1_does_not_start_the_reply_timeout() {
         use std::sync::atomic::Ordering;
 
