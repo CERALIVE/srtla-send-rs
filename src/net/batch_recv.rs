@@ -85,6 +85,11 @@ mod unix_impl {
         /// socket (`0` = nothing sent yet). Owned by the socket so callers
         /// never have to stamp send-telemetry by hand into the sans-IO core.
         last_sent_ms: AtomicU64,
+        // Limit the real syscall, not the async wait or the caller's retry loop.
+        #[cfg(test)]
+        pub(crate) send_budget: std::sync::Mutex<Option<usize>>,
+        #[cfg(test)]
+        pub(crate) blocked: std::sync::atomic::AtomicBool,
     }
 
     impl BatchUdpSocket {
@@ -104,6 +109,10 @@ mod unix_impl {
                 inner: UdpSocket::from_std(socket.into())?,
                 generation: super::next_socket_generation(),
                 last_sent_ms: AtomicU64::new(0),
+                #[cfg(test)]
+                send_budget: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                blocked: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -233,6 +242,16 @@ mod unix_impl {
             if n == 0 {
                 return Ok(0);
             }
+
+            #[cfg(test)]
+            let n = match self.send_budget.lock().unwrap().as_mut() {
+                None => n,
+                Some(left) if *left == 0 => {
+                    self.blocked.store(true, Ordering::Relaxed);
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                Some(left) => std::mem::take(left).min(n),
+            };
 
             // Only initialize the `0..n` slots we actually send.
             let mut iov: [std::mem::MaybeUninit<libc::iovec>; BATCH_SEND_SIZE] =

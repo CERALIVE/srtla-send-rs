@@ -1141,6 +1141,153 @@ mod tests {
         pkt
     }
 
+    #[cfg(target_os = "linux")]
+    mod jam {
+        use std::net::UdpSocket as Sink;
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        use super::*;
+        use crate::test_helpers::{advance_test_clock, create_test_connections};
+
+        fn received(sink: &Sink) -> Vec<Vec<u8>> {
+            let mut packets = Vec::new();
+            let mut buf = [0; 64];
+            loop {
+                match sink.recv(&mut buf) {
+                    Ok(n) => packets.push(buf[..n].to_vec()),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return packets,
+                    Err(e) => panic!("loopback receive: {e}"),
+                }
+            }
+        }
+
+        async fn check(jammed: usize, prefix: usize) {
+            let healthy = 1 - jammed;
+            let mut links = create_test_connections(2).await;
+            let mut io = ConnIoMap::new();
+            let sinks = [0, 1].map(|_| Sink::bind("127.0.0.1:0").unwrap());
+            for (link, sink) in links.iter().zip(&sinks) {
+                sink.set_nonblocking(true).unwrap();
+                let peer = sink.local_addr().unwrap();
+                let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+                socket
+                    .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+                    .unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let tx = Arc::new(BatchUdpSocket::new(socket).unwrap());
+                // Prime reactor writability before starting the virtual interval.
+                tx.send(b"warm", peer).await.unwrap();
+                assert_eq!(received(sink), [b"warm".to_vec()]);
+                io.insert(
+                    link.conn_id,
+                    ConnIo::unmapped(tx, Arc::new(SourceIpBinder), peer, link.local_ip),
+                );
+            }
+            let full = io[&links[jammed].conn_id].socket.clone();
+            *full.send_budget.lock().unwrap() = Some(prefix);
+            let mut tracker = SequenceTracker::new();
+            let mut last = None;
+            let now = srtla_core::utils::now_ms();
+            for (idx, seq) in [(jammed, 100), (jammed, 101), (healthy, 102)] {
+                forward_via_connection(
+                    idx,
+                    &data_packet(seq),
+                    Some(seq),
+                    &mut links,
+                    &mut io,
+                    &mut last,
+                    &mut tracker,
+                    now,
+                )
+                .await;
+            }
+
+            // One serial sender, never a second task bypassing a pending flush.
+            // 102 may already have arrived in reverse order. Only 103 is fresh.
+            let old = [data_packet(100).to_vec(), data_packet(101).to_vec()];
+            let (encoder, input) = tokio::sync::oneshot::channel::<[u8; 24]>();
+            let start = tokio::time::Instant::now();
+            {
+                let turn = async {
+                    flush_all_batches_at(&mut links, &mut io, &mut tracker, now).await;
+                    assert!(full.blocked.load(Ordering::Relaxed));
+                    let original = input.await.unwrap();
+                    let config = ConfigSnapshot {
+                        mode: srtla_core::mode::SchedulingMode::Classic,
+                        ..ConfigSnapshot::default()
+                    };
+                    handle_srt_datagram(
+                        &original,
+                        SocketAddr::from(([127, 0, 0, 1], 9000)),
+                        &mut links,
+                        &mut io,
+                        &mut last,
+                        &mut tracker,
+                        &mut ClientPin::new(),
+                        &mut NoLinkLog::default(),
+                        &mut None,
+                        true,
+                        &config,
+                        &srtla_core::priority::CriticalWindow::new(),
+                        now,
+                    )
+                    .await;
+                    assert_eq!(tokio::time::Instant::now(), start);
+                    assert!(links.iter().any(|link| link.needs_flush_timer()));
+                    let deadline = now + 15;
+                    tokio::time::sleep_until(start + Duration::from_millis(15)).await;
+                    flush_all_batches_at(&mut links, &mut io, &mut tracker, deadline).await;
+                };
+                let mut turn = std::pin::pin!(turn);
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(turn.as_mut().poll(&mut cx).is_pending());
+                assert!(full.blocked.load(Ordering::Relaxed), "fault not reached");
+                assert_eq!(received(&sinks[jammed]), old[..prefix]);
+                encoder.send(data_packet(103)).unwrap();
+                assert!(turn.as_mut().poll(&mut cx).is_pending());
+                advance_test_clock(Duration::from_millis(15)).await;
+                assert_eq!(start.elapsed(), Duration::from_millis(15));
+                let finished = turn.as_mut().poll(&mut cx).is_ready();
+                assert_eq!(*full.send_budget.lock().unwrap(), Some(0));
+                assert!(received(&sinks[jammed]).is_empty());
+                assert_eq!(
+                    received(&sinks[healthy]),
+                    [data_packet(102).to_vec(), data_packet(103).to_vec()],
+                    "healthy socket missed fresh original 103 by +15 ms"
+                );
+                assert!(finished, "sender still waiting on writability");
+            }
+            assert!(links[jammed].connected);
+            *full.send_budget.lock().unwrap() = None;
+            advance_test_clock(Duration::from_millis(15)).await;
+            flush_all_batches_at(&mut links, &mut io, &mut tracker, now + 30).await;
+            assert_eq!(received(&sinks[jammed]), old[prefix..]);
+            assert!(received(&sinks[healthy]).is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn full_first() {
+            check(0, 0).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn full_last() {
+            check(1, 0).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn short_then_full() {
+            check(0, 1).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn short_then_full_last() {
+            check(1, 1).await;
+        }
+    }
+
     /// A packet waiting on a quieter link was routed before the packets that
     /// fill a busy link's batch. It must reach the wire when that batch does,
     /// not on the 15ms timer, or the receiver sees a reorder hole.
