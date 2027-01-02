@@ -71,10 +71,10 @@ impl Receiver {
     pub fn pinned(&self) -> ResolvedAddrs {
         match *self {
             Self::Host { .. } => ResolvedAddrs::new(),
-            Self::Pair { ipv4, ipv6, port } => smallvec::smallvec![
+            Self::Pair { ipv4, ipv6, port } => ResolvedAddrs::from([
                 SocketAddr::from((ipv4, port)),
-                SocketAddr::from((ipv6, port))
-            ],
+                SocketAddr::from((ipv6, port)),
+            ]),
         }
     }
 

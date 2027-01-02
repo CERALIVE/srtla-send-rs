@@ -45,7 +45,7 @@ mod tests {
                 UplinkPacket {
                     conn_id: id,
                     generation,
-                    bytes: SmallVec::from_slice_copy(&reply),
+                    bytes: SmallVec::from(reply),
                 },
                 &mut links,
                 &io,
@@ -100,7 +100,7 @@ mod tests {
             let packet = UplinkPacket {
                 conn_id,
                 generation,
-                bytes: SmallVec::from_slice_copy(&SRTLA_TYPE_REG3.to_be_bytes()),
+                bytes: SmallVec::from(SRTLA_TYPE_REG3.to_be_bytes()),
             };
             handle_uplink_packet(
                 packet,

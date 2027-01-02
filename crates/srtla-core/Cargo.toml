@@ -2,6 +2,7 @@
 name = "srtla-core"
 version = "3.0.0"
 edition = "2024"
+rust-version = "1.100"
 description = "Pure sans-IO core for the SRTLA sender: connection state, path selection, registration, congestion control"
 license = "MIT"
 authors = ["Thomas Lekanger <mail@datagutt.no>"]
@@ -11,7 +12,7 @@ repository = "https://github.com/irlserver/srtla_send"
 srtla-protocol = { path = "../srtla-protocol" }
 rand = "0.9"
 rustc-hash = "2.1"
-smallvec = "=2.0.0-alpha.12"
+smallvec = "=2.0.0"
 tracing = "0.1"
 # Only pulled in by the test-internals feature: advance_test_clock() in the core
 # test-helpers surface calls tokio::time::advance, which must compile even in a

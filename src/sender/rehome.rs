@@ -339,10 +339,10 @@ mod tests {
         /// Two uplinks on 127.0.0.1 (so a socket rebuild really binds), both
         /// pinned to `remote`.
         async fn new(remote: SocketAddr) -> Self {
-            let connections = smallvec::smallvec![
+            let connections = SmallVec::from([
                 create_test_connection().await,
                 create_test_connection().await,
-            ];
+            ]);
             let mut conn_io = create_test_conn_io_map(&connections);
             for io in conn_io.values_mut() {
                 io.remote = remote;

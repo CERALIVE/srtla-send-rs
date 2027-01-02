@@ -135,7 +135,7 @@ pub fn spawn_reader(
                         if data.is_empty() {
                             continue;
                         }
-                        let packet = SmallVec::from_slice_copy(data);
+                        let packet = SmallVec::from(data);
                         if packet_tx
                             .send(UplinkPacket {
                                 conn_id,

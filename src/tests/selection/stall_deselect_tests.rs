@@ -977,7 +977,7 @@ mod tests {
         let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let seq_tracker = SequenceTracker::new();
         let incoming = SrtlaIncoming {
-            srtla_ack_numbers: smallvec::smallvec![seq],
+            srtla_ack_numbers: [seq].into(),
             read_any: true,
             ..Default::default()
         };
@@ -1038,7 +1038,7 @@ mod tests {
         let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let seq_tracker = SequenceTracker::new();
         let incoming = SrtlaIncoming {
-            srtla_ack_numbers: smallvec::smallvec![seq, 4244],
+            srtla_ack_numbers: [seq, 4244].into(),
             read_any: true,
             ..Default::default()
         };
@@ -1095,7 +1095,7 @@ mod tests {
         }
         assert_eq!(conns[0].unproven_sends, 1);
         let ack = SrtlaIncoming {
-            srtla_ack_numbers: smallvec::smallvec![seq],
+            srtla_ack_numbers: [seq].into(),
             read_any: true,
             ..Default::default()
         };
@@ -1140,7 +1140,7 @@ mod tests {
         conns[0].handle_srt_ack(501, now + 5, false);
         assert_eq!(conns[0].in_flight_packets, 1);
         let ack = |seq: u32| SrtlaIncoming {
-            srtla_ack_numbers: smallvec::smallvec![seq],
+            srtla_ack_numbers: [seq].into(),
             read_any: true,
             ..Default::default()
         };

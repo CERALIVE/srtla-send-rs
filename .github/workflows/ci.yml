@@ -59,7 +59,7 @@ jobs:
 
   # Primary gate — runs on the PINNED nightly from rust-toolchain.toml. The
   # `toolchain` input is intentionally omitted so setup-rust-toolchain reads the
-  # toolchain file (nightly-2026-06-12 + rustfmt/clippy/rust-src + the aarch64
+  # toolchain file (pinned nightly + rustfmt/clippy/rust-src + the aarch64
   # target). Upstream floated `nightly`; the fork pins a date for a reproducible
   # device build, so CI must honour the pin. Keep every upstream step (fmt,
   # clippy -D warnings, check, bounded tests, and the cargo audit).

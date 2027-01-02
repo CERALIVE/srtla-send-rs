@@ -1472,7 +1472,7 @@ mod tests {
 
         let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let incoming = SrtlaIncoming {
-            ack_numbers: smallvec::smallvec![101],
+            ack_numbers: [101].into(),
             read_any: true,
             ..Default::default()
         };
@@ -1515,7 +1515,7 @@ mod tests {
         seq_tracker.insert(100, conns[0].conn_id, now - 200);
 
         let incoming = SrtlaIncoming {
-            ack_numbers: smallvec::smallvec![101],
+            ack_numbers: [101].into(),
             read_any: true,
             ..Default::default()
         };
