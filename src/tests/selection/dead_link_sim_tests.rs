@@ -476,7 +476,7 @@ mod tests {
                 }
                 Ev::SrtlaAck { link, seqs } => {
                     let incoming = SrtlaIncoming {
-                        srtla_ack_numbers: SmallVec::from_slice_copy(&seqs),
+                        srtla_ack_numbers: SmallVec::from(seqs.as_slice()),
                         read_any: true,
                         ..Default::default()
                     };
@@ -489,7 +489,7 @@ mod tests {
                 Ev::SrtAck { link, last_acked } => {
                     // The wire field names the first sequence still owed.
                     let incoming = SrtlaIncoming {
-                        ack_numbers: smallvec::smallvec![last_acked + 1],
+                        ack_numbers: [last_acked + 1].into(),
                         read_any: true,
                         ..Default::default()
                     };
@@ -497,7 +497,7 @@ mod tests {
                 }
                 Ev::Nak { link, seq } => {
                     let incoming = SrtlaIncoming {
-                        nak_numbers: smallvec::smallvec![seq],
+                        nak_numbers: [seq].into(),
                         read_any: true,
                         ..Default::default()
                     };

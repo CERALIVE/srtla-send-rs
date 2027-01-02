@@ -76,7 +76,7 @@ mod tests {
             let packet = UplinkPacket {
                 conn_id: self.connections[link].conn_id,
                 generation: 0,
-                bytes: SmallVec::from_slice_copy(data),
+                bytes: SmallVec::from(data),
             };
             let client_addr = self.client.local_addr().unwrap();
             handle_uplink_packet(

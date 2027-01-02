@@ -9,7 +9,7 @@
 # Bump policy: only as part of a deliberate, COMPAT-GATED upstream-merge or
 # toolchain-bump PR — never silently. Re-run the full gate after any bump.
 [toolchain]
-channel = "nightly-2026-06-12"
+channel = "nightly-2026-10-01"
 components = ["rustfmt", "clippy", "rust-src"]
 targets = ["aarch64-unknown-linux-gnu"]
 profile = "minimal"

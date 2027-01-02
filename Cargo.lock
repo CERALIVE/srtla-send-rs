@@ -725,9 +725,9 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "smallvec"
-version = "2.0.0-alpha.12"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef784004ca8777809dcdad6ac37629f0a97caee4c685fcea805278d81dd8b857"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 
 [[package]]
 name = "socket2"
@@ -745,7 +745,7 @@ version = "3.0.0"
 dependencies = [
  "rand 0.9.5",
  "rustc-hash",
- "smallvec 2.0.0-alpha.12",
+ "smallvec 2.0.0",
  "srtla-protocol",
  "tokio",
  "tracing",
@@ -755,7 +755,7 @@ dependencies = [
 name = "srtla-protocol"
 version = "0.1.0"
 dependencies = [
- "smallvec 2.0.0-alpha.12",
+ "smallvec 2.0.0",
 ]
 
 [[package]]
@@ -773,7 +773,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smallvec 2.0.0-alpha.12",
+ "smallvec 2.0.0",
  "socket2",
  "srtla-core",
  "srtla-protocol",

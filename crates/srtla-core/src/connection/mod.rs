@@ -781,7 +781,7 @@ impl SrtlaConnection {
         if !self.stall_probe_due() || !self.batch_sender.accepts_data() {
             return None;
         }
-        let mut probe: SmallVec<u8, 1500> = SmallVec::from_slice_copy(pkt);
+        let mut probe: SmallVec<u8, 1500> = SmallVec::from(pkt);
         SrtData::set_retransmit(&mut probe);
         Some(self.queue_probe_packet(&probe, seq, send_time_ms))
     }

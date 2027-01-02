@@ -109,9 +109,7 @@ pub(crate) async fn process_uplink_packet_at(
                 incoming.nak_numbers = nak_list;
             }
             if client_addr.is_some() && client_dedup.should_forward_nak(data, now) {
-                incoming
-                    .forward_to_client
-                    .push(SmallVec::from_slice_copy(data));
+                incoming.forward_to_client.push(SmallVec::from(data));
             }
         } else if pt == SRTLA_TYPE_ACK {
             let ack_list = SrtlaAck::parse(data);
@@ -141,15 +139,11 @@ pub(crate) async fn process_uplink_packet_at(
                 incoming.negotiated_latency_ms = Some(rcv_ms);
             }
             // Sniffing only — the handshake still belongs to the client.
-            incoming
-                .forward_to_client
-                .push(SmallVec::from_slice_copy(data));
+            incoming.forward_to_client.push(SmallVec::from(data));
         } else if pt == SRTLA_TYPE_KEEPALIVE {
             conn.handle_keepalive_echo(data, now);
         } else {
-            incoming
-                .forward_to_client
-                .push(SmallVec::from_slice_copy(data));
+            incoming.forward_to_client.push(SmallVec::from(data));
         }
     }
     Ok(incoming)

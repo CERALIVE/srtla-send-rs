@@ -410,7 +410,7 @@ mod tests {
 
     #[tokio::test]
     async fn dead_reader_is_restarted_for_active_connection() {
-        let mut connections = smallvec::smallvec![create_test_connection().await];
+        let mut connections = SmallVec::from([create_test_connection().await]);
         let conn_id = connections[0].conn_id;
         let mut conn_io = create_test_conn_io_map(&connections);
         let mut reg = SrtlaRegistrationManager::new();
@@ -869,10 +869,10 @@ mod tests {
 
     impl RehomeFixture {
         async fn new(remote: SocketAddr) -> Self {
-            let connections = smallvec::smallvec![
+            let connections = SmallVec::from([
                 create_test_connection().await,
                 create_test_connection().await,
-            ];
+            ]);
             let mut conn_io = create_test_conn_io_map(&connections);
             for io in conn_io.values_mut() {
                 io.remote = remote;

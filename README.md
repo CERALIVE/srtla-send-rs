@@ -76,7 +76,7 @@ On other platforms, build from source.
 
 ## Requirements
 
-- Rust and Cargo. `rust-toolchain.toml` pins `nightly-2026-06-12` (see [Toolchain](#toolchain)), and rustup installs it on the first `cargo` command. `rustfmt.toml` uses unstable options, so formatting needs that nightly too.
+- Rust 1.100 or newer and Cargo. `rust-toolchain.toml` pins `nightly-2026-10-01` (see [Toolchain](#toolchain)), and rustup installs it on the first `cargo` command. `rustfmt.toml` uses unstable options, so formatting needs that nightly too.
 - Unix (Linux/macOS) or Windows
   - Note: SIGHUP-based IP reload is Unix-only; Windows runs without that arm
 
@@ -187,7 +187,7 @@ The fork is based on upstream `df0b3938791ff24eced4aed8b29e3d49d0efb639` (v4.0.1
 
 ### Toolchain
 
-`rust-toolchain.toml` pins `nightly-2026-06-12` (the crate needs nightly for its `rustfmt` configuration; upstream floats on `nightly`, the fork pins a date so the device image is reproducible). `cargo` picks it up automatically; the "Build" section above still applies.
+`rust-toolchain.toml` pins `nightly-2026-10-01` (the crate needs nightly for its `rustfmt` configuration; upstream floats on `nightly`, the fork pins a date so the device image is reproducible). `cargo` picks it up automatically; the "Build" section above still applies.
 
 ### Flags added by the fork
 

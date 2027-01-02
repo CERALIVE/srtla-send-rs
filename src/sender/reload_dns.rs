@@ -169,7 +169,7 @@ mod tests {
             let mut dns = ReloadDns::new();
             let hold = dns.slot.clone().acquire_owned().await.unwrap();
             v4.weight = 3;
-            let links = smallvec::smallvec![v4, extra, v6];
+            let links = SmallVec::from([v4, extra, v6]);
             let plan = ReloadPlan::inspect(&connections, &conn_io, &links);
             dns.start(links, plan.pinned, 0, &Receiver::host("::1", port), true);
             tokio::select! {

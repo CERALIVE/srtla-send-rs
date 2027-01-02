@@ -63,14 +63,11 @@ const EMPTY_BUCKET: u16 = u16::MAX;
 fn hash_packet(packet: &[u8]) -> u64 {
     const K: u64 = 0x517cc1b727220a95;
     let mut h: u64 = (packet.len() as u64).wrapping_mul(K);
-    let mut chunks = packet.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = packet.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_ne_bytes(chunk);
         h = (h.rotate_left(5) ^ word).wrapping_mul(K);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
@@ -235,9 +232,7 @@ impl ClientDedup {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if self.pending.len() < ACK_RING_SIZE
                     && !self.pending.contains_key(&key)
-                    && queue
-                        .send((addr, SmallVec::from_slice_copy(packet)))
-                        .is_ok()
+                    && queue.send((addr, SmallVec::from(packet))).is_ok()
                 {
                     self.pending.insert(key, false);
                 }
